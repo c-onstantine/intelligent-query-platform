@@ -18,6 +18,9 @@ spring:
     enabled: true
     locations: classpath:db/migration
     baseline-on-migrate: true
+    # baseline 版本必须为 0：schema 非空（历史遗留对象或手工建表）时，默认 baseline=1
+    # 会把 V1 记为已执行而跳过建表，后续 V2 必然报 "relation does not exist"
+    baseline-version: 0
     # 迁移脚本内含 ${user.xxx} 等示例文本，关闭占位符替换避免被当成 Flyway 占位符
     placeholder-replacement: false
   data:

@@ -70,8 +70,7 @@ export IQP_REDIS_PASSWORD="<.env 中 IQP_REDIS_PASSWORD>"
 
 ## 三、数据库初始化（SQL）
 
-- **建表 DDL**：由 IQP 应用的 **Flyway** 自动执行（`iqp-backend/src/main/resources/db/migration/V1__init.sql`），含 `CREATE EXTENSION vector` 与全部 21 张表（用户/数据源/表元数据/向量/三层指标/对话/反馈评测/权限/查询日志）。**无需手动执行**。
-- **容器首次启动兜底脚本**：`initdb-extra/01-init.sql`，仅当数据卷为空时由 PG 入口脚本自动执行，幂等创建 `vector` 扩展并打初始化标记，不与 Flyway 冲突。
+- **建表 DDL**：由 IQP 应用的 **Flyway** 自动执行（`iqp-backend/src/main/resources/db/migration/V1__init.sql`），含 `CREATE EXTENSION vector` 与全部业务表。**无需手动执行**，容器也不再挂载任何 initdb 脚本，`public` schema 完全交给 Flyway 管理。
 - **admin 用户**：由应用层 `AdminInitRunner` 在首次启动时通过环境变量 `IQP_ADMIN_PASSWORD` 生成（BCrypt 哈希无法手写进 SQL）。本机启动应用前需：
   ```bash
   export IQP_ADMIN_PASSWORD="<admin 登录密码>"
@@ -117,8 +116,6 @@ docker/
 ├── docker-compose.yml          # 编排（PG + Redis）
 ├── .env.example                # 环境变量模板
 ├── .env                        # 实际配置（不提交 git）
-├── initdb-extra/
-│   └── 01-init.sql            # PG 首次启动兜底脚本
 └── README.md
 ```
 

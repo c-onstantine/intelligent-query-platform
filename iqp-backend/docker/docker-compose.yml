@@ -32,8 +32,6 @@ services:
       - "${IQP_PG_PORT:-5432}:5432"
     volumes:
       - iqp_pg_data:/var/lib/postgresql/data
-      # 首次启动（卷为空）时自动执行 initdb-extra/ 下脚本（幂等兜底，见 01-init.sql）
-      - ./initdb-extra:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${IQP_DB_USERNAME:-iqp} -d ${IQP_DB_NAME:-iqp}"]
       interval: 5s

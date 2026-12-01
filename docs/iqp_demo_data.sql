@@ -5,6 +5,8 @@
 -- 场景：电商销售分析（多表关联 / 时间序列 / 分类维度 / 比率 / 表达式）
 -- 用法：psql -U postgres -d iqp_demo -f iqp_demo_data.sql
 --       或在 pgAdmin / DBeaver 中直接执行
+-- 注释：所有表与字段均带 COMMENT 注释，术语（度量/维度/枚举字典）与
+--       docs/2026-12-01-metric-config-guide.md 对齐，可直接据此配置语义模型与指标
 -- ============================================================
 
 -- 清理（如已存在则先删除）
@@ -32,6 +34,14 @@ CREATE TABLE categories (
     sort_order  INTEGER DEFAULT 0
 );
 
+-- 表与字段注释（度量/维度/枚举字典口径，对齐 docs/2026-12-01-metric-config-guide.md）
+COMMENT ON TABLE categories IS '商品分类维度表（两级自关联），粒度：一行一个分类。作为维度：一级/二级分类、分类名称';
+COMMENT ON COLUMN categories.id IS '分类ID，主键';
+COMMENT ON COLUMN categories.name IS '分类名称，如 数码电子、手机通讯';
+COMMENT ON COLUMN categories.parent_id IS '上级分类ID，关联 categories.id；NULL 表示一级分类';
+COMMENT ON COLUMN categories.level IS '分类层级：1=一级分类 2=二级分类';
+COMMENT ON COLUMN categories.sort_order IS '展示排序号，数值越小越靠前';
+
 -- ============================================================
 -- 2. 商品表（products）
 -- ============================================================
@@ -48,6 +58,19 @@ CREATE TABLE products (
     create_date   DATE NOT NULL,
     update_date   DATE
 );
+
+COMMENT ON TABLE products IS '商品维度表，粒度：一行一个商品。作为维度：品牌、分类、商品状态；可配置度量：平均售价=AVG(price)、库存量=SUM(stock)';
+COMMENT ON COLUMN products.id IS '商品ID，主键';
+COMMENT ON COLUMN products.name IS '商品名称，形如 商品-1';
+COMMENT ON COLUMN products.category_id IS '所属分类ID，关联 categories.id';
+COMMENT ON COLUMN products.brand IS '品牌名称，如 华为、小米';
+COMMENT ON COLUMN products.price IS '商品售价（元）';
+COMMENT ON COLUMN products.cost IS '商品成本价（元），用于毛利测算';
+COMMENT ON COLUMN products.stock IS '当前库存数量（件）';
+COMMENT ON COLUMN products.unit IS '计量单位，默认 件';
+COMMENT ON COLUMN products.status IS '商品状态：1=在售 0=下架';
+COMMENT ON COLUMN products.create_date IS '商品上架日期';
+COMMENT ON COLUMN products.update_date IS '最近更新日期';
 
 -- ============================================================
 -- 3. 客户表（customers）
@@ -67,6 +90,20 @@ CREATE TABLE customers (
     status        SMALLINT NOT NULL DEFAULT 1  -- 1=正常 0=冻结
 );
 
+COMMENT ON TABLE customers IS '客户维度表，粒度：一行一个客户。作为维度：性别、年龄段、大区、城市、会员等级、注册日期；可配置度量：客户数=COUNT(id)';
+COMMENT ON COLUMN customers.id IS '客户ID，主键';
+COMMENT ON COLUMN customers.name IS '客户姓名';
+COMMENT ON COLUMN customers.gender IS '性别：1=男 2=女';
+COMMENT ON COLUMN customers.age IS '年龄（岁）';
+COMMENT ON COLUMN customers.region IS '所属大区：华东/华北/华南/西南/华中/西北/东北';
+COMMENT ON COLUMN customers.city IS '所在城市';
+COMMENT ON COLUMN customers.phone IS '联系电话';
+COMMENT ON COLUMN customers.email IS '电子邮箱';
+COMMENT ON COLUMN customers.register_date IS '注册日期，可作为时间维度';
+COMMENT ON COLUMN customers.vip_level IS '会员等级：0=普通 1=银卡 2=金卡 3=钻石';
+COMMENT ON COLUMN customers.member_points IS '会员积分余额';
+COMMENT ON COLUMN customers.status IS '账户状态：1=正常 0=冻结';
+
 -- ============================================================
 -- 4. 仓库表（warehouses）
 -- ============================================================
@@ -78,6 +115,14 @@ CREATE TABLE warehouses (
     address     VARCHAR(200),
     manager     VARCHAR(50)
 );
+
+COMMENT ON TABLE warehouses IS '仓库维度表，粒度：一行一个仓库。作为维度：仓库、所属大区；与 inventory 组合分析库存分布';
+COMMENT ON COLUMN warehouses.id IS '仓库ID，主键';
+COMMENT ON COLUMN warehouses.name IS '仓库名称，如 华东一号仓';
+COMMENT ON COLUMN warehouses.region IS '所属大区：华东/华北/华南/西南/华中/西北/东北';
+COMMENT ON COLUMN warehouses.city IS '所在城市';
+COMMENT ON COLUMN warehouses.address IS '仓库详细地址';
+COMMENT ON COLUMN warehouses.manager IS '仓库负责人姓名';
 
 -- ============================================================
 -- 5. 供应商表（suppliers）
@@ -92,6 +137,16 @@ CREATE TABLE suppliers (
     category    VARCHAR(50),
     cooperation_level SMALLINT DEFAULT 1  -- 1=普通 2=核心 3=战略
 );
+
+COMMENT ON TABLE suppliers IS '供应商维度表，粒度：一行一个供应商。作为维度：所属大区、主营品类、合作级别';
+COMMENT ON COLUMN suppliers.id IS '供应商ID，主键';
+COMMENT ON COLUMN suppliers.name IS '供应商名称，形如 供应商-1';
+COMMENT ON COLUMN suppliers.contact IS '联系人姓名';
+COMMENT ON COLUMN suppliers.phone IS '联系电话';
+COMMENT ON COLUMN suppliers.region IS '所属大区';
+COMMENT ON COLUMN suppliers.city IS '所在城市';
+COMMENT ON COLUMN suppliers.category IS '主营品类，对应 categories 表的一级分类名称';
+COMMENT ON COLUMN suppliers.cooperation_level IS '合作级别：1=普通 2=核心 3=战略';
 
 -- ============================================================
 -- 6. 订单表（orders）
@@ -112,6 +167,21 @@ CREATE TABLE orders (
     remark          TEXT
 );
 
+COMMENT ON TABLE orders IS '订单事实表，粒度：一行一个订单。核心度量：GMV=SUM(total_amount)、实付金额=SUM(pay_amount)、订单数=COUNT(id)、客单价=AVG(pay_amount)；核心维度：下单日期、订单状态、下单渠道、支付方式、大区';
+COMMENT ON COLUMN orders.id IS '订单ID，主键，可作为 COUNT 度量的统计列';
+COMMENT ON COLUMN orders.order_no IS '订单编号，形如 ORD0000000001，唯一';
+COMMENT ON COLUMN orders.customer_id IS '下单客户ID，关联 customers.id';
+COMMENT ON COLUMN orders.order_date IS '下单日期，时间维度，用于趋势、同比环比分析';
+COMMENT ON COLUMN orders.total_amount IS '商品总金额（元），优惠前金额，GMV 度量的统计列';
+COMMENT ON COLUMN orders.discount_amount IS '订单级优惠金额（元）';
+COMMENT ON COLUMN orders.pay_amount IS '实付金额（元）= 商品总金额 - 优惠金额 + 运费，销售额度量的统计列';
+COMMENT ON COLUMN orders.freight IS '运费（元）';
+COMMENT ON COLUMN orders.status IS '订单状态：1=待付款 2=已付款 3=已发货 4=已完成 5=已取消 6=退款中 7=已退款；口径示例：退款GMV = status=7 的 SUM(pay_amount)';
+COMMENT ON COLUMN orders.payment_method IS '支付方式：alipay=支付宝 wechat=微信 credit_card=信用卡 bank_transfer=银行转账';
+COMMENT ON COLUMN orders.channel IS '下单渠道：app=App web=网页 mini_program=小程序 third_party=第三方';
+COMMENT ON COLUMN orders.region IS '下单地区（大区），地区维度的分组列';
+COMMENT ON COLUMN orders.remark IS '订单备注：加急发货/开发票，无备注为 NULL';
+
 -- ============================================================
 -- 7. 订单明细表（order_items）
 -- ============================================================
@@ -125,6 +195,15 @@ CREATE TABLE order_items (
     amount      NUMERIC(12,2) NOT NULL   -- 小计 = quantity * unit_price - discount
 );
 
+COMMENT ON TABLE order_items IS '订单明细事实表，粒度：一行一个订单行（单个订单含 1-5 个商品）。核心度量：销量=SUM(quantity)、销售额=SUM(amount)；核心维度：商品、所属订单';
+COMMENT ON COLUMN order_items.id IS '明细ID，主键';
+COMMENT ON COLUMN order_items.order_id IS '所属订单ID，关联 orders.id';
+COMMENT ON COLUMN order_items.product_id IS '商品ID，关联 products.id，商品维度的关联键';
+COMMENT ON COLUMN order_items.quantity IS '购买数量（件），销量度量的统计列';
+COMMENT ON COLUMN order_items.unit_price IS '成交单价（元），取自 products.price';
+COMMENT ON COLUMN order_items.discount IS '单品优惠金额（元），不超过该行金额的 20%';
+COMMENT ON COLUMN order_items.amount IS '行小计金额（元）= 购买数量 × 成交单价 - 单品优惠，销售额度量的统计列';
+
 -- ============================================================
 -- 8. 支付记录表（payments）
 -- ============================================================
@@ -136,6 +215,14 @@ CREATE TABLE payments (
     status        SMALLINT NOT NULL,  -- 1=成功 0=失败
     payment_time  TIMESTAMP NOT NULL
 );
+
+COMMENT ON TABLE payments IS '支付流水事实表，粒度：一行一次支付。核心度量：支付金额=SUM(amount)、支付笔数=COUNT(id)；核心维度：支付方式、支付日期';
+COMMENT ON COLUMN payments.id IS '支付流水ID，主键';
+COMMENT ON COLUMN payments.order_id IS '关联订单ID，关联 orders.id';
+COMMENT ON COLUMN payments.payment_method IS '支付方式：alipay/wechat/credit_card/bank_transfer';
+COMMENT ON COLUMN payments.amount IS '支付金额（元），等于订单实付金额';
+COMMENT ON COLUMN payments.status IS '支付结果：1=成功 0=失败';
+COMMENT ON COLUMN payments.payment_time IS '支付时间，精确到日';
 
 -- ============================================================
 -- 9. 物流发货表（shipments）
@@ -150,6 +237,15 @@ CREATE TABLE shipments (
     status       SMALLINT NOT NULL  -- 1=已发货 2=运输中 3=已签收 4=异常
 );
 
+COMMENT ON TABLE shipments IS '物流发货事实表，粒度：一行一次发货。核心度量：发货单数=COUNT(id)、平均签收时长=AVG(receive_date - ship_date)；核心维度：承运商、收货大区、发货日期';
+COMMENT ON COLUMN shipments.id IS '发货单ID，主键';
+COMMENT ON COLUMN shipments.order_id IS '关联订单ID，关联 orders.id';
+COMMENT ON COLUMN shipments.ship_date IS '发货日期';
+COMMENT ON COLUMN shipments.receive_date IS '签收日期，未签收为 NULL';
+COMMENT ON COLUMN shipments.carrier IS '承运商：顺丰/中通/圆通/韵达/京东';
+COMMENT ON COLUMN shipments.region IS '收货地区（大区）';
+COMMENT ON COLUMN shipments.status IS '物流状态：1=已发货 2=运输中 3=已签收 4=异常';
+
 -- ============================================================
 -- 10. 商品评价表（reviews）
 -- ============================================================
@@ -163,6 +259,15 @@ CREATE TABLE reviews (
     review_date DATE NOT NULL
 );
 
+COMMENT ON TABLE reviews IS '商品评价事实表，粒度：一行一条评价。核心度量：评价数=COUNT(id)、平均评分=AVG(rating)、好评率=rating>=4 的评价占比；核心维度：商品、评分、评价日期';
+COMMENT ON COLUMN reviews.id IS '评价ID，主键';
+COMMENT ON COLUMN reviews.product_id IS '被评价商品ID，关联 products.id';
+COMMENT ON COLUMN reviews.customer_id IS '评价客户ID，关联 customers.id';
+COMMENT ON COLUMN reviews.order_id IS '关联订单ID，关联 orders.id';
+COMMENT ON COLUMN reviews.rating IS '评分：1-5 分，5 分为最高，平均评分度量的统计列';
+COMMENT ON COLUMN reviews.content IS '评价内容文本';
+COMMENT ON COLUMN reviews.review_date IS '评价日期';
+
 -- ============================================================
 -- 11. 库存快照表（inventory）
 -- ============================================================
@@ -174,6 +279,14 @@ CREATE TABLE inventory (
     reserved    INTEGER DEFAULT 0,  -- 预留库存
     update_date DATE NOT NULL
 );
+
+COMMENT ON TABLE inventory IS '库存快照事实表，粒度：一行一个商品在一个仓库的某日快照。核心度量：库存量=SUM(stock)、可用库存=SUM(stock - reserved)；核心维度：商品、仓库、快照日期';
+COMMENT ON COLUMN inventory.id IS '快照ID，主键';
+COMMENT ON COLUMN inventory.product_id IS '商品ID，关联 products.id';
+COMMENT ON COLUMN inventory.warehouse_id IS '仓库ID，关联 warehouses.id';
+COMMENT ON COLUMN inventory.stock IS '库存数量（件），库存量度量的统计列';
+COMMENT ON COLUMN inventory.reserved IS '预留（占用）库存数量（件）';
+COMMENT ON COLUMN inventory.update_date IS '库存快照日期，当前固定为 2026-06-30';
 
 -- ============================================================
 -- 12. 退款记录表（refunds）
@@ -187,6 +300,15 @@ CREATE TABLE refunds (
     status        SMALLINT NOT NULL,  -- 1=申请中 2=已退款 3=已拒绝
     refund_date   DATE NOT NULL
 );
+
+COMMENT ON TABLE refunds IS '退款事实表，粒度：一行一张退款单。核心度量：退款金额=SUM(refund_amount)、退款单数=COUNT(id)；核心维度：退款状态、退款原因、退款日期';
+COMMENT ON COLUMN refunds.id IS '退款单ID，主键';
+COMMENT ON COLUMN refunds.order_id IS '关联订单ID，关联 orders.id';
+COMMENT ON COLUMN refunds.customer_id IS '申请退款客户ID，关联 customers.id';
+COMMENT ON COLUMN refunds.refund_amount IS '退款金额（元），等于订单实付金额，退款金额度量的统计列';
+COMMENT ON COLUMN refunds.reason IS '退款原因：商品质量问题/物流损坏/七天无理由/与描述不符/发错货/不喜欢';
+COMMENT ON COLUMN refunds.status IS '退款状态：1=申请中 2=已退款 3=已拒绝';
+COMMENT ON COLUMN refunds.refund_date IS '退款日期';
 
 -- ============================================================
 -- 数据生成
@@ -287,7 +409,7 @@ INSERT INTO orders (order_no, customer_id, order_date, total_amount, discount_am
 SELECT
     'ORD' || lpad(g.id::text, 10, '0'),
     1 + floor(random() * 5000)::int,
-    DATE '2024-01-01' + g.id,  -- 每天一单，覆盖约55个月
+    DATE '2024-01-01' + (g.id % 900),  -- 平均每天约22单，覆盖 2024-01 至 2026-06 共30个月
     ROUND((50 + random() * 9950)::numeric, 2),
     CASE WHEN random() > 0.3 THEN ROUND((random() * 500)::numeric, 2) ELSE 0 END,
     ROUND(((50 + random() * 9950) - CASE WHEN random() > 0.3 THEN ROUND((random() * 500)::numeric, 2) ELSE 0 END + (CASE WHEN random() > 0.2 THEN 10 ELSE 0 END))::numeric, 2),
@@ -308,21 +430,36 @@ SELECT
 FROM generate_series(1, 20000) AS g(id);
 
 -- 7. 订单明细（每单1-5个商品，约60000行）
+WITH items AS (
+    SELECT o.id AS order_id,
+           generate_series(1, 1 + floor(random() * 5)::int) AS seq
+    FROM orders o
+    WHERE o.id <= 20000
+), picked AS (
+    SELECT i.order_id,
+           1 + floor(random() * 200)::int AS product_id,
+           1 + floor(random() * 5)::int   AS quantity
+    FROM items i
+), priced AS (
+    SELECT k.order_id,
+           k.product_id,
+           k.quantity,
+           p.price,
+           -- 单品优惠不超过该行金额的 20%，保证 amount 非负
+           CASE WHEN random() > 0.5
+                THEN ROUND((p.price * k.quantity * random() * 0.2)::numeric, 2)
+                ELSE 0 END AS discount
+    FROM picked k
+    JOIN products p ON p.id = k.product_id
+)
 INSERT INTO order_items (order_id, product_id, quantity, unit_price, discount, amount)
-SELECT
-    o.id,
-    1 + floor(random() * 200)::int,
-    1 + floor(random() * 5)::int,
-    (SELECT price FROM products WHERE id = 1 + floor(random() * 200)::int),
-    CASE WHEN random() > 0.5 THEN ROUND((random() * 100)::numeric, 2) ELSE 0 END,
-    ROUND(((SELECT price FROM products WHERE id = 1 + floor(random() * 200)::int) * (1 + floor(random() * 5)::int) - CASE WHEN random() > 0.5 THEN ROUND((random() * 100)::numeric, 2) ELSE 0 END))::numeric, 2)
-FROM orders o
-CROSS JOIN generate_series(1, CASE WHEN random() > 0.3 THEN 1 WHEN random() > 0.6 THEN 2 WHEN random() > 0.8 THEN 3 WHEN random() > 0.9 THEN 4 ELSE 5 END) AS g(item_seq)
-WHERE o.id <= 20000;
-
--- 修正 order_items.amount = quantity * unit_price - discount（精确计算）
-UPDATE order_items SET
-    amount = quantity * unit_price - discount;
+SELECT order_id,
+       product_id,
+       quantity,
+       price,
+       discount,
+       ROUND((price * quantity - discount)::numeric, 2)
+FROM priced;
 
 -- 8. 支付记录（已付款及之后的订单有支付记录）
 INSERT INTO payments (order_id, payment_method, amount, status, payment_time)
@@ -352,7 +489,7 @@ SELECT
 FROM orders o
 WHERE o.status >= 3;
 
--- 10. 商品评价（已完成订单约1/3有评价，约10000条）
+-- 10. 商品评价（已完成订单中约四成有评价）
 INSERT INTO reviews (product_id, customer_id, order_id, rating, content, review_date)
 SELECT
     (SELECT oi.product_id FROM order_items oi WHERE oi.order_id = o.id ORDER BY random() LIMIT 1),
@@ -365,7 +502,7 @@ FROM orders o
 WHERE o.status = 4 AND random() > 0.6
 LIMIT 10000;
 
--- 11. 库存快照（200商品 × 10仓库 = 2000行，日期为2026-06-30）
+-- 11. 库存快照（在售商品 × 10仓库，快照日期 2026-06-30）
 INSERT INTO inventory (product_id, warehouse_id, stock, reserved, update_date)
 SELECT
     p.id,
