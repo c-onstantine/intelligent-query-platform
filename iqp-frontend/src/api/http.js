@@ -1,0 +1,47 @@
+import axios from 'axios'
+import { ElMessage } from 'element-plus'
+import { useUserStore } from '@/store/user'
+import { useMenuStore } from '@/store/menu'
+
+const http = axios.create({
+  baseURL: '/api/v1',
+  timeout: 60000
+})
+
+// 请求拦截：自动注入 token
+http.interceptors.request.use((config) => {
+  const userStore = useUserStore()
+  if (userStore.token) {
+    config.headers.Authorization = 'Bearer ' + userStore.token
+  }
+  return config
+})
+
+// 响应拦截：统一解包 R{code,message,data}；401 跳登录
+http.interceptors.response.use(
+  (resp) => {
+    const body = resp.data
+    if (body && typeof body === 'object' && 'code' in body) {
+      if (body.code === 0) {
+        return body.data
+      }
+      ElMessage.error(body.message || '请求失败')
+      return Promise.reject(new Error(body.message || 'biz error'))
+    }
+    return body
+  },
+  (err) => {
+    if (err.response && err.response.status === 401) {
+      const userStore = useUserStore()
+      const menuStore = useMenuStore()
+      userStore.clear()
+      menuStore.clear()
+      window.location.href = '/login'
+    } else if (err.response && err.response.data && err.response.data.message) {
+      ElMessage.error(err.response.data.message)
+    }
+    return Promise.reject(err)
+  }
+)
+
+export default http

@@ -1,0 +1,8 @@
+# 智能体工作目录
+.temp/
+.workbuddy/
+.creator-staging/
+
+# IDE
+.idea/
+.vscode/

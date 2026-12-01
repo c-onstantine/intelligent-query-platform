@@ -1,0 +1,68 @@
+# ============================================================
+# 智能问数平台 (IQP) 中间件编排
+# 目标主机：192.168.56.3 (CentOS 7 + Docker Compose)
+# 仅包含中间件；IQP 应用本身在本机/开发机运行，连接本编排。
+#
+# 用法：
+#   cd iqp-backend/docker
+#   cp .env.example .env      # 按需修改密码/端口
+#   docker compose up -d
+#   docker compose ps
+#
+# 拉取镜像提示（内网/离线环境）：
+#   - pgvector/pgvector:pg17 需先 docker pull 或 save/load 导入
+#   - redis:7-alpine
+#   若虚机无法直连 docker hub，可在有网主机 pull 后：
+#     docker save pgvector/pgvector:pg17 redis:7-alpine > iqp-middleware.tar
+#     传到虚机执行 docker load -i iqp-middleware.tar
+# ============================================================
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    container_name: iqp-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${IQP_DB_NAME:-iqp}
+      POSTGRES_USER: ${IQP_DB_USERNAME:-iqp}
+      POSTGRES_PASSWORD: ${IQP_DB_PASSWORD:?请在 .env 中设置 IQP_DB_PASSWORD}
+      # pgvector HNSW 索引参数（可选，默认即可）
+      PGOPTIONS: "-c default_toast_compression=lz4"
+    ports:
+      - "${IQP_PG_PORT:-5432}:5432"
+    volumes:
+      - iqp_pg_data:/var/lib/postgresql/data
+      # 首次启动（卷为空）时自动执行 initdb-extra/ 下脚本（幂等兜底，见 01-init.sql）
+      - ./initdb-extra:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${IQP_DB_USERNAME:-iqp} -d ${IQP_DB_NAME:-iqp}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - iqp-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: iqp-redis
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${IQP_REDIS_PASSWORD:?请在 .env 中设置 IQP_REDIS_PASSWORD}"]
+    ports:
+      - "${IQP_REDIS_PORT:-6379}:6379"
+    volumes:
+      - iqp_redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a ${IQP_REDIS_PASSWORD} ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - iqp-net
+
+volumes:
+  iqp_pg_data:
+  iqp_redis_data:
+
+networks:
+  iqp-net:
+    driver: bridge
