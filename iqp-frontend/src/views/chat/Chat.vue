@@ -50,11 +50,12 @@
     <section class="chat-main">
       <div class="chat-messages" ref="msgBox">
         <div v-for="m in messages" :key="m.id" class="msg" :class="m.role.toLowerCase()">
-          <div class="bubble">
-            <!-- USER -->
-            <template v-if="m.role === 'USER'">{{ m.question }}</template>
-            <!-- ASSISTANT -->
-            <template v-else>
+          <!-- USER -->
+          <div v-if="m.role === 'USER'" class="bubble">{{ m.question }}</div>
+          <!-- ASSISTANT -->
+          <template v-else>
+            <img class="msg-avatar" src="/logo.png" alt="" />
+            <div class="bubble">
               <div v-if="(m.clarifyOptions && m.clarifyOptions.length) || m.clarification" class="assistant-content">
                 <div v-if="m.summary" class="msg-summary">{{ m.summary }}</div>
                 <div v-if="m.clarification" class="msg-summary">{{ m.clarification }}</div>
@@ -113,11 +114,12 @@
                 <AppButton v-if="m.traceId" link @click="openTrace(m)">详情</AppButton>
                 <AppButton v-if="m.sqlText" link @click="openShare(m)">分享</AppButton>
               </div>
-            </template>
-          </div>
+            </div>
+          </template>
         </div>
 
         <div v-if="isConvLoading" class="msg assistant">
+          <img class="msg-avatar msg-avatar--bouncing" src="/logo.png" alt="" />
           <div class="bubble typing">
             <span class="typing-text">{{ progressText || '正在分析数据' }}</span>
             <span class="typing-dots">
