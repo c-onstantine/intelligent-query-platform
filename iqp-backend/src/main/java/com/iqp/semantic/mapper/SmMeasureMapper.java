@@ -1,7 +1,7 @@
 package com.iqp.semantic.mapper;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
-import com.iqp.semantic.SmMeasureEntity;
+import com.iqp.semantic.entity.SmMeasureEntity;
 import org.apache.ibatis.annotations.Mapper;
 
 @Mapper
