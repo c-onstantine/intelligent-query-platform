@@ -36,5 +36,7 @@ public class QueryLogEntity {
 
     private String errorMsg;
 
+    private String planJson;
+
     private LocalDateTime createdAt;
 }

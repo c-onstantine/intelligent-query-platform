@@ -33,7 +33,7 @@ import { AppButton, AppInput } from '@/components/base'
 const router = useRouter()
 const userStore = useUserStore()
 const menuStore = useMenuStore()
-const form = reactive({ username: 'admin', password: '' })
+const form = reactive({ username: '', password: '' })
 const loading = ref(false)
 
 async function doLogin() {

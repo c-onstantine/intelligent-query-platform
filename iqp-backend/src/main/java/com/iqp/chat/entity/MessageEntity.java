@@ -17,13 +17,13 @@ public class MessageEntity {
 
     private Long conversationId;
 
-    /** 全链路追踪 ID（一次提问贯穿 LLM-1 → 执行 → LLM-2） */
+    /** 鍏ㄩ摼璺拷韪?ID锛堜竴娆℃彁闂疮绌?LLM-1 鈫?鎵ц 鈫?LLM-2锛?*/
     private String traceId;
 
     /** USER / ASSISTANT */
     private String role;
 
-    /** 本条消息实际使用的数据源（自动路由时由 LLM-1 选定） */
+    /** 鏈潯娑堟伅瀹為檯浣跨敤鐨勬暟鎹簮锛堣嚜鍔ㄨ矾鐢辨椂鐢?LLM-1 閫夊畾锛?*/
     private Long datasourceId;
 
     private String question;
@@ -51,7 +51,7 @@ public class MessageEntity {
     private String summary;
 
     private String chartConfig;
-
+    private String planJson;
     private String suggestions;
 
     private String clarifyOptions;

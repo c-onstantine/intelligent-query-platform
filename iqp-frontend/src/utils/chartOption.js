@@ -5,8 +5,15 @@ const COLORS = ['#1e40af', '#3b82f6', '#10b981', '#c559f0', '#94a3b8']
 export function buildChartOption(chart, columns, rows) {
   if (!chart) return null
   if (chart.type === 'forecast') return buildForecastOption(chart)
+  const allowed = ['line', 'bar', 'pie', 'table']
+  if (!allowed.includes(chart.type)) return null
+  if (chart.type === 'table') return null
+  if (!Array.isArray(columns) || !Array.isArray(rows) || rows.length === 0) return null
   const x = chart.x
-  const y = chart.y || []
+  const y = Array.isArray(chart.y) ? chart.y : []
+  if (!x || !columns.includes(x) || y.length === 0 || y.some((name) => !columns.includes(name))) {
+    return null
+  }
   const series = y.map((name) => ({
     name,
     type: chart.type === 'pie' ? 'pie' : chart.type,

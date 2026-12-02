@@ -8,8 +8,8 @@ import lombok.Data;
 import java.time.LocalDateTime;
 
 /**
- * 统一指标（取代原子/派生/复合三层固化存储）。
- * 时间/过滤/分组/同环比为查询时参数，不进指标定义。
+ * 缁熶竴鎸囨爣锛堝彇浠ｅ師瀛?娲剧敓/澶嶅悎涓夊眰鍥哄寲瀛樺偍锛夈€?
+ * 鏃堕棿/杩囨护/鍒嗙粍/鍚岀幆姣斾负鏌ヨ鏃跺弬鏁帮紝涓嶈繘鎸囨爣瀹氫箟銆?
  */
 @Data
 @TableName("metric")
@@ -18,7 +18,7 @@ public class MetricEntity {
     @TableId(type = IdType.AUTO)
     private Long id;
 
-    /** 指标名（全局唯一） */
+    /** 鎸囨爣鍚嶏紙鍏ㄥ眬鍞竴锛?*/
     private String name;
 
     private String label;
@@ -28,31 +28,31 @@ public class MetricEntity {
     /** SIMPLE / RATIO / DERIVED */
     private String metricType;
 
-    /** SIMPLE/RATIO：所属模型 */
+    /** SIMPLE/RATIO锛氭墍灞炴ā鍨?*/
     private Long modelId;
 
-    /** SIMPLE：引用度量名 */
+    /** SIMPLE锛氬紩鐢ㄥ害閲忓悕 */
     private String measureName;
 
-    /** RATIO：分子度量名 */
+    /** RATIO锛氬垎瀛愬害閲忓悕 */
     private String numeratorMeasure;
 
-    /** RATIO：分母度量名（新版语义：引用指标名；旧版兼容：模型内度量名） */
+    /** RATIO锛氬垎姣嶅害閲忓悕锛堟柊鐗堣涔夛細寮曠敤鎸囨爣鍚嶏紱鏃х増鍏煎锛氭ā鍨嬪唴搴﹂噺鍚嶏級 */
     private String denominatorMeasure;
 
-    /** RATIO：分子口径筛选器（JSON 数组，作用于分子指标底层度量） */
+    /** RATIO锛氬垎瀛愬彛寰勭瓫閫夊櫒锛圝SON 鏁扮粍锛屼綔鐢ㄤ簬鍒嗗瓙鎸囨爣搴曞眰搴﹂噺锛?*/
     private String numeratorFilters;
 
-    /** RATIO：分母口径筛选器（JSON 数组，作用于分母指标底层度量） */
+    /** RATIO锛氬垎姣嶅彛寰勭瓫閫夊櫒锛圝SON 鏁扮粍锛屼綔鐢ㄤ簬鍒嗘瘝鎸囨爣搴曞眰搴﹂噺锛?*/
     private String denominatorFilters;
 
-    /** DERIVED：表达式（引用其它指标名 + 四则运算） */
+    /** DERIVED锛氳〃杈惧紡锛堝紩鐢ㄥ叾瀹冩寚鏍囧悕 + 鍥涘垯杩愮畻锛?*/
     private String expression;
 
-    /** 指标级筛选器（口径固化，JSON 数组: [{"dim":"status","op":"=","value":"refunded"}]） */
+    /** 鎸囨爣绾х瓫閫夊櫒锛堝彛寰勫浐鍖栵紝JSON 鏁扮粍: [{"dim":"status","op":"=","value":"refunded"}]锛?*/
     private String metricFilters;
 
-    /** DERIVED：引用指标名列表（逗号分隔，保存时校验无环） */
+    /** DERIVED锛氬紩鐢ㄦ寚鏍囧悕鍒楄〃锛堥€楀彿鍒嗛殧锛屼繚瀛樻椂鏍￠獙鏃犵幆锛?*/
     private String refMetricNames;
 
     private String owner;
@@ -62,7 +62,21 @@ public class MetricEntity {
     private Integer enabled;
 
     private Integer version;
-
+    /** 允许查询的维度（JSON 数组；空 = 全部） */
+    private String allowedDimensions;
+    /** 指标时间维度（覆盖模型默认时间维度） */
+    private String metricTimeDim;
+    private String unit;
+    /** NUMBER / PERCENT / CURRENCY */
+    private String format;
+    private Integer decimalScale;
+    /** CUMULATIVE 累计方式：MTD/YTD/ROLLING */
+    private String cumulativeType;
+    private Integer cumulativeWindow;
+    /** CONVERSION 转化实体维度 */
+    private String conversionEntity;
+    /** CONVERSION 转化时间窗（天） */
+    private Integer conversionWindowDays;
     private LocalDateTime createdAt;
 
     private LocalDateTime updatedAt;

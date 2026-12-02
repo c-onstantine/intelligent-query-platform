@@ -60,15 +60,20 @@ public class QueryController {
             throw new BizException(403, "无该数据源权限");
         }
         MetricQueryEngine.BuiltSql built = queryEngine.build(body.getDatasourceId(), body.getRequest());
-        TraceContext ctx = TraceContext.builder().userId(userId).build();
+        TraceContext ctx = TraceContext.builder()
+                .traceId(java.util.UUID.randomUUID().toString())
+                .userId(userId).build();
         TargetQueryExecutor.QueryResult result = securityQueryExecutor.execute(
                 ctx, body.getDatasourceId(), "SEMANTIC_TRIAL", built.sql(), built.params());
-        return R.ok(Map.of(
-                "sql", built.sql(),
-                "params", built.params(),
-                "outputColumns", built.outputColumns(),
-                "columns", result.getColumns(),
-                "rows", result.getRows(),
-                "rowCount", result.getRowCount()));
+        java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+        out.put("sql", built.sql());
+        out.put("params", built.params());
+        out.put("outputColumns", built.outputColumns());
+        out.put("plan", built.plan());
+        out.put("metadata", built.metadata());
+        out.put("columns", result.getColumns());
+        out.put("rows", result.getRows());
+        out.put("rowCount", result.getRowCount());
+        return R.ok(out);
     }
 }

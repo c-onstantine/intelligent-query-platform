@@ -32,6 +32,8 @@ public class ApiKeyEntity {
 
     private LocalDateTime lastUsedAt;
 
+    private LocalDateTime expiresAt;
+
     @TableLogic
     private Integer deleted;
 

@@ -90,3 +90,13 @@ scope 按模块缩写：`chat`/`metric`/`nl2sql`/`semantic`/`security`/`datasour
 示例：`fix(security): SSE 异步分发时恢复 SecurityContext 避免 AccessDenied`
 
 > AI生成
+
+## 八、语义层与安全边界（2026-12-02 整改后）
+
+- 指标类型：`SIMPLE / RATIO / DERIVED / CUMULATIVE / CONVERSION`。`CONVERSION` 复用 RATIO 的分子/分母语义；`CUMULATIVE` 的 `measureName` 存基础指标名。
+- 时间粒度：`QueryRequest.granularity` 支持 `day/week/month/quarter/year`，时间维度由 `metricTimeDim` 或模型 `defaultTimeDim` 决定；累计指标必须在时间粒度查询下执行。
+- 同环比：支持多指标同时对比；单指标输出 `cur_value/prev_value/change_value/change_rate`，多指标输出 `<metric>_cur/_prev/_change_rate`；`alignSamePeriod` 控制同期对齐。
+- 维度白名单：`metric.allowedDimensions` 同时约束维度、筛选维度和时间维度；违规返回 400。
+- SQL 安全：所有目标库查询走 `SecurityQueryExecutor`；列 DENY 在执行前 AST 预检并 403，列 MASK 在结果集按 SELECT 表达式源列匹配后置零/脱敏，聚合表达式同样生效。
+- 查询计划：`BuiltSql.plan/metadata` 随查询接口返回，并写入 `message.plan_json` / `query_log.plan_json`。
+- 认证：JWT 带 `ver` claim，改密/禁用用户会 bump `token_version` 使旧 token 立即失效；登录失败按 `security.login.maxAttempts/lockMinutes` 锁定。

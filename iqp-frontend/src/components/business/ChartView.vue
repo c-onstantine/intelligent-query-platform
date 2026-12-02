@@ -12,11 +12,16 @@ const props = defineProps({
 
 const el = ref(null)
 let chart = null
+let resizeObserver = null
 
 onMounted(() => {
   chart = echarts.init(el.value)
   chart.setOption(props.option)
   window.addEventListener('resize', onResize)
+  if (window.ResizeObserver) {
+    resizeObserver = new ResizeObserver(onResize)
+    resizeObserver.observe(el.value)
+  }
 })
 
 function onResize() {
@@ -25,6 +30,10 @@ function onResize() {
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
+  if (resizeObserver) {
+    resizeObserver.disconnect()
+    resizeObserver = null
+  }
   if (chart) {
     chart.dispose()
     chart = null

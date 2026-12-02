@@ -22,10 +22,15 @@ public class JwtService {
     }
 
     public String generate(Long userId, String username) {
+        return generate(userId, username, 0);
+    }
+
+    public String generate(Long userId, String username, int tokenVersion) {
         long expireMs = properties.getSecurity().getJwtExpireMinutes() * 60_000L;
         return Jwts.builder()
                 .subject(String.valueOf(userId))
                 .claim("username", username)
+                .claim("ver", tokenVersion)
                 .issuedAt(new Date())
                 .expiration(new Date(System.currentTimeMillis() + expireMs))
                 .signWith(key())

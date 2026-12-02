@@ -25,6 +25,16 @@ http.interceptors.response.use(
       if (body.code === 0) {
         return body.data
       }
+      if (body.code === 401) {
+        const userStore = useUserStore()
+        const menuStore = useMenuStore()
+        userStore.clear()
+        menuStore.clear()
+        if (window.location.pathname !== '/login') {
+          window.location.href = '/login'
+        }
+        return Promise.reject(new Error(body.message || '登录已过期'))
+      }
       ElMessage.error(body.message || '请求失败')
       return Promise.reject(new Error(body.message || 'biz error'))
     }

@@ -48,6 +48,11 @@ public class JwtAuthFilter extends OncePerRequestFilter {
                 if (user == null || user.getStatus() == null || user.getStatus() != 1) {
                     throw new IllegalArgumentException("账号不可用");
                 }
+                int tokenVersion = claims.get("ver", Integer.class) == null ? 0 : claims.get("ver", Integer.class);
+                int currentVersion = user.getTokenVersion() == null ? 0 : user.getTokenVersion();
+                if (tokenVersion != currentVersion) {
+                    throw new IllegalArgumentException("凭证已失效，请重新登录");
+                }
                 boolean admin = userMapper.findRoleCodes(userId).stream()
                         .anyMatch("ADMIN"::equalsIgnoreCase);
                 CurrentUser.set(userId);

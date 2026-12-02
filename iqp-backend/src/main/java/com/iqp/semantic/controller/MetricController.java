@@ -52,6 +52,7 @@ public class MetricController {
     private final EmbeddingService embeddingService;
     private final CacheService cacheService;
     private final ObjectMapper objectMapper;
+    private final org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
 
     // ==================== 请求结构 ====================
 
@@ -83,6 +84,17 @@ public class MetricController {
         private String owner;
         private String tags;
         private Integer enabled;
+        /** 允许维度（JSON 数组；空=全部） */
+        private String allowedDimensions;
+        private String metricTimeDim;
+        private String unit;
+        private String format;
+        private Integer decimalScale;
+        /** CUMULATIVE：MTD/YTD/ROLLING */
+        private String cumulativeType;
+        private Integer cumulativeWindow;
+        private String conversionEntity;
+        private Integer conversionWindowDays;
     }
 
     // ==================== CRUD ====================
@@ -111,10 +123,13 @@ public class MetricController {
         validate(req, null);
         MetricEntity metric = new MetricEntity();
         apply(metric, req);
+        metric.setVersion(1);
         metricMapper.insert(metric);
         if (metric.getEnabled() != null && metric.getEnabled() == 1) {
-            queryEngine.validateResolvable(metric.getName());
+            queryEngine.validateCompiled(metric.getName(), resolveDatasourceId(metric));
         }
+        syncDependencies(metric);
+        changeLog(metric, "CREATE", null);
         upsertEmbedding(metric);
         cacheService.bumpVersion();
         return R.ok(metric.getId());
@@ -124,6 +139,7 @@ public class MetricController {
     @Transactional
     public R<Void> update(@PathVariable Long id, @RequestBody @Valid MetricSaveReq req) {
         MetricEntity metric = require(id);
+        MetricEntity before = copy(metric);
         validate(req, id);
         if (!metric.getName().equals(req.getName())) {
             assertNotReferenced(metric.getName(), id, "重命名");
@@ -132,10 +148,13 @@ public class MetricController {
             assertNotReferenced(metric.getName(), id, "停用");
         }
         apply(metric, req);
+        metric.setVersion((metric.getVersion() == null ? 1 : metric.getVersion()) + 1);
         metricMapper.updateById(metric);
         if (metric.getEnabled() != null && metric.getEnabled() == 1) {
-            queryEngine.validateResolvable(metric.getName());
+            queryEngine.validateCompiled(metric.getName(), resolveDatasourceId(metric));
         }
+        syncDependencies(metric);
+        changeLog(metric, "UPDATE", before);
         upsertEmbedding(metric);
         cacheService.bumpVersion();
         return R.ok();
@@ -147,6 +166,8 @@ public class MetricController {
         MetricEntity metric = require(id);
         assertNotReferenced(metric.getName(), id, "删除");
         metricMapper.deleteById(id);
+        jdbcTemplate.update("DELETE FROM metric_dependency WHERE metric_id = ? OR depends_on_metric_id = ?", id, id);
+        changeLog(metric, "DELETE", copy(metric));
         embeddingService.delete(EmbedRefType.METRIC.name(), id);
         cacheService.bumpVersion();
         return R.ok();
@@ -212,7 +233,9 @@ public class MetricController {
         return R.ok(java.util.Map.of(
                 "sql", built.sql(),
                 "params", built.params(),
-                "outputColumns", built.outputColumns()));
+                "outputColumns", built.outputColumns(),
+                "plan", built.plan(),
+                "metadata", built.metadata()));
     }
 
     // ==================== 校验 ====================
@@ -221,9 +244,9 @@ public class MetricController {
         if (!SqlLiterals.isIdentifier(req.getName())) {
             throw new BizException("指标名仅允许字母数字下划线");
         }
-        if (!"SIMPLE".equals(req.getMetricType()) && !"RATIO".equals(req.getMetricType())
-                && !"DERIVED".equals(req.getMetricType())) {
-            throw new BizException("指标类型仅支持 SIMPLE/RATIO/DERIVED");
+        if (!Set.of("SIMPLE", "RATIO", "DERIVED", "CUMULATIVE", "CONVERSION")
+                .contains(req.getMetricType())) {
+            throw new BizException("指标类型仅支持 SIMPLE/RATIO/DERIVED/CUMULATIVE/CONVERSION");
         }
         MetricEntity exists = metricMapper.selectOne(new LambdaQueryWrapper<MetricEntity>()
                 .eq(MetricEntity::getName, req.getName()).last("LIMIT 1"));
@@ -240,7 +263,7 @@ public class MetricController {
                 }
                 validateMetricFilters(req);
             }
-            case "RATIO" -> {
+            case "RATIO", "CONVERSION" -> {
                 MetricEntity numRef = isBlank(req.getNumeratorMeasure()) ? null : findMetric(req.getNumeratorMeasure());
                 MetricEntity denRef = isBlank(req.getDenominatorMeasure()) ? null : findMetric(req.getDenominatorMeasure());
                 if (numRef != null || denRef != null) {
@@ -270,6 +293,25 @@ public class MetricController {
                         throw new BizException("RATIO 指标必须指定分子与分母度量");
                     }
                     validateMetricFilters(req);
+                }
+            }
+            case "CUMULATIVE" -> {
+                if (isBlank(req.getMeasureName())) {
+                    throw new BizException("CUMULATIVE 指标必须填写 base metric（measureName）");
+                }
+                MetricEntity base = findMetric(req.getMeasureName());
+                if (base == null || base.getEnabled() == null || base.getEnabled() != 1) {
+                    throw new BizException("CUMULATIVE base metric 不存在或已停用");
+                }
+                if (!"SIMPLE".equals(base.getMetricType())) {
+                    throw new BizException("CUMULATIVE base metric 必须是 SIMPLE 指标");
+                }
+                if (req.getName().equals(base.getName())) {
+                    throw new BizException("CUMULATIVE 指标不能引用自身");
+                }
+                String type = req.getCumulativeType() == null ? "MTD" : req.getCumulativeType().toUpperCase();
+                if (!Set.of("MTD", "YTD", "ROLLING").contains(type)) {
+                    throw new BizException("累计方式仅支持 MTD/YTD/ROLLING");
                 }
             }
             case "DERIVED" -> {
@@ -450,7 +492,12 @@ public class MetricController {
                         || expression.charAt(j) == '_')) {
                     j++;
                 }
-                out.add(expression.substring(i, j));
+                String ident = expression.substring(i, j);
+                boolean function = j < expression.length() && expression.charAt(j) == '(';
+                if (!function && !Set.of("ROUND", "ABS", "GREATEST", "LEAST", "COALESCE")
+                        .contains(ident.toUpperCase())) {
+                    out.add(ident);
+                }
                 i = j;
             } else {
                 i++;
@@ -469,6 +516,12 @@ public class MetricController {
             metric.setMeasureName(null);
             metric.setNumeratorMeasure(null);
             metric.setDenominatorMeasure(null);
+        } else if ("CUMULATIVE".equals(req.getMetricType())) {
+            metric.setModelId(null);
+            metric.setMeasureName(req.getMeasureName());
+            metric.setNumeratorMeasure(null);
+            metric.setDenominatorMeasure(null);
+            metric.setExpression(null);
         } else {
             metric.setModelId(req.getModelId());
             if ("SIMPLE".equals(req.getMetricType())) {
@@ -490,6 +543,15 @@ public class MetricController {
         } else {
             metric.setRefMetricNames(null);
         }
+        metric.setAllowedDimensions(isBlank(req.getAllowedDimensions()) ? null : req.getAllowedDimensions().trim());
+        metric.setMetricTimeDim(blankToNull(req.getMetricTimeDim()));
+        metric.setUnit(blankToNull(req.getUnit()));
+        metric.setFormat(blankToNull(req.getFormat()));
+        metric.setDecimalScale(req.getDecimalScale());
+        metric.setCumulativeType(blankToNull(req.getCumulativeType()));
+        metric.setCumulativeWindow(req.getCumulativeWindow());
+        metric.setConversionEntity(blankToNull(req.getConversionEntity()));
+        metric.setConversionWindowDays(req.getConversionWindowDays());
         metric.setOwner(req.getOwner());
         metric.setTags(req.getTags());
         metric.setMetricFilters(isBlank(req.getMetricFilters()) ? null : req.getMetricFilters().trim());
@@ -501,15 +563,66 @@ public class MetricController {
         }
     }
 
+    private static String blankToNull(String value) {
+        return value == null || value.isBlank() ? null : value.trim();
+    }
+
+    private MetricEntity copy(MetricEntity metric) {
+        return objectMapper.convertValue(metric, MetricEntity.class);
+    }
+
+    private void changeLog(MetricEntity metric, String action, MetricEntity before) {
+        try {
+            Long operator = com.iqp.security.support.CurrentUser.get();
+            jdbcTemplate.update("INSERT INTO metric_change_log "
+                            + "(metric_id, metric_name, action, before_json, after_json, operator_id) "
+                            + "VALUES (?, ?, ?, ?, ?, ?)",
+                    metric.getId(), metric.getName(), action,
+                    before == null ? null : objectMapper.writeValueAsString(before),
+                    objectMapper.writeValueAsString(metric), operator);
+        } catch (Exception e) {
+            log.warn("指标变更审计写入失败: metric={}, action={}, error={}", metric.getName(), action, e.getMessage());
+        }
+    }
+
+    private void syncDependencies(MetricEntity metric) {
+        jdbcTemplate.update("DELETE FROM metric_dependency WHERE metric_id = ?", metric.getId());
+        List<String> refs = new ArrayList<>();
+        if ("DERIVED".equals(metric.getMetricType())) {
+            refs.addAll(idents(metric.getExpression() == null ? "" : metric.getExpression()));
+        } else if ("RATIO".equals(metric.getMetricType()) || "CONVERSION".equals(metric.getMetricType())) {
+            if (!isBlank(metric.getNumeratorMeasure())) refs.add(metric.getNumeratorMeasure());
+            if (!isBlank(metric.getDenominatorMeasure())) refs.add(metric.getDenominatorMeasure());
+        } else if ("CUMULATIVE".equals(metric.getMetricType()) && !isBlank(metric.getMeasureName())) {
+            refs.add(metric.getMeasureName());
+        }
+        for (String ref : new HashSet<>(refs)) {
+            MetricEntity target = findMetric(ref);
+            if (target == null || target.getId().equals(metric.getId())) {
+                continue;
+            }
+            jdbcTemplate.update("INSERT INTO metric_dependency "
+                            + "(metric_id, depends_on_metric_id, dependency_type) VALUES (?, ?, ?) "
+                            + "ON CONFLICT (metric_id, depends_on_metric_id) DO NOTHING",
+                    metric.getId(), target.getId(), metric.getMetricType());
+        }
+    }
+
     /** 指标 → 数据源（SIMPLE/RATIO 取模型；新版 RATIO 取分子引用指标的模型；DERIVED 取首个引用指标的模型数据源） */
     private Long resolveDatasourceId(MetricEntity metric) {
-        if ("RATIO".equals(metric.getMetricType())) {
+        if ("RATIO".equals(metric.getMetricType()) || "CONVERSION".equals(metric.getMetricType())) {
             MetricEntity numRef = findMetric(metric.getNumeratorMeasure());
             if (numRef != null && numRef.getModelId() != null) {
                 SemanticModelEntity model = modelMapper.selectById(numRef.getModelId());
                 if (model != null) {
                     return model.getDatasourceId();
                 }
+            }
+        }
+        if ("CUMULATIVE".equals(metric.getMetricType())) {
+            MetricEntity base = findMetric(metric.getMeasureName());
+            if (base != null) {
+                return resolveDatasourceId(base);
             }
         }
         if (metric.getModelId() != null) {

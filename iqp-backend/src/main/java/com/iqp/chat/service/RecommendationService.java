@@ -32,6 +32,8 @@ public class RecommendationService {
     private final SqlExampleMapper sqlExampleMapper;
     private final MetricMapper metricMapper;
     private final SmDimensionMapper smDimensionMapper;
+    private final com.iqp.semantic.mapper.SemanticModelMapper modelMapper;
+    private final com.iqp.security.service.PermissionService permissionService;
     private final AppConfigService appConfigService;
 
     public List<String> recommend(Long datasourceId) {
@@ -61,6 +63,8 @@ public class RecommendationService {
         }
 
         if (results.size() < topn) {
+            Set<Long> visible = permissionService.visibleDatasourceIds(
+                    com.iqp.security.support.CurrentUser.get());
             List<MetricEntity> metrics = metricMapper.selectList(
                     new LambdaQueryWrapper<MetricEntity>()
                             .eq(MetricEntity::getEnabled, 1)
@@ -69,6 +73,21 @@ public class RecommendationService {
             for (MetricEntity metric : metrics) {
                 if (results.size() >= topn) {
                     break;
+                }
+                if (datasourceId != null || visible != null) {
+                    if (metric.getModelId() == null) {
+                        continue;
+                    }
+                    var model = modelMapper.selectById(metric.getModelId());
+                    if (model == null) {
+                        continue;
+                    }
+                    if (datasourceId != null && !datasourceId.equals(model.getDatasourceId())) {
+                        continue;
+                    }
+                    if (visible != null && !visible.contains(model.getDatasourceId())) {
+                        continue;
+                    }
                 }
                 String label = metric.getLabel() == null || metric.getLabel().isBlank()
                         ? metric.getName() : metric.getLabel();

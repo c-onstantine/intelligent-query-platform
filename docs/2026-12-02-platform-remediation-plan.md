@@ -278,3 +278,26 @@ N+1 与缓存（P2-1）、查询计划（P2-2）、审计（P2-3/P2-8）、前�
 - 缓存未纳入行/列权限变更，权限收回后最长 5 分钟内仍可能命中旧结果。
 - P0-12 只解决“不返回无限行”和“不谎报总数”，没有默认提供“截断后的真实总数”；需要总数时应让 LLM 生成 COUNT 查询（该 SQL 是聚合形态，不会被加 LIMIT）。
 - `COUNT(*) OVER()` 自动总数需要额外查询与 `totalCount` 字段，按计划作为 P1 的按需能力，不默认开启，避免每次明细查询多付一次全表 count。
+
+## 十一、P1/P2 实施记录（2026-12-02）
+
+P1 16 项、P2 14 项全部落地，Flyway 迁移至 V15。后端 `mvn clean compile`、前端 `npm run build` 通过，并完成真实库 + 浏览器的端到端验证。
+
+| 范围 | 状态 | 落地要点 |
+|------|------|----------|
+| P1 语义层 | 完成 | 时间粒度（day/week/month/quarter/year）、累计指标（MTD/YTD/ROLLING）、比率/派生、多指标同环比、维度白名单、试编译；维度支持中文标签与“月份/日期”等时间别名；指标中文名确定性兜底，避免 LLM 选到宽泛指标或误路由 NL2SQL |
+| P1 安全 | 完成 | 行权限注入、列 MASK/DENY、JWT `token_version` 撤销、登录失败锁定、API Key 过期/撤销、LLM 与 Embedding 故障降级、提示注入防护、审计日志 |
+| P2 后端 | 完成 | 查询缓存版本化、查询计划落库、指标依赖图与变更审计、动态连接池治理、慢查询日志、分享/导出级联清理 |
+| P2 前端 | 完成 | 401 统一登出、图表空态与容器 ResizeObserver、指标累计/转化表单与保存校验、分享页、推荐可见性、会话批量删除 |
+| 浏览器验收 | 通过 | 语义问数（区域/订单）、月度时间粒度、YTD 累计 7 行（212 万 → 1331 万）、图表渲染、SQL 预览、分享链接免登录重跑、API Key 调用 MCP、过期/撤销拒绝、旧令牌失效、连续失败锁定、推荐按权限过滤 |
+
+**验证中发现并修复**
+
+- SSE 异步 dispatch 被 Security 拒绝：放行 `DispatcherType.ASYNC/ERROR`，并改为发送 `error` 事件后 `complete()`，避免二次异常分发。
+- 同一问题多指标同环比别名冲突：改用指标名生成 `<metric>_cur/_prev/_change_rate`。
+- 时间粒度与显式时间维度重复：按 `模型+维度` 去重，GROUP BY 只保留 trunc 表达式。
+- 累计窗口 `PARTITION BY DATE_TRUNC(...)` 不在 GROUP BY：改为先按粒度截断再取年/月。
+- 列 MASK 对 `SUM(col)` 无效：用 `ExpressionVisitorAdapter` 收集 SELECT 内源列，并按 SELECT 顺序兜底。
+- 分享重跑丢参数类型：JSON 中的 ISO 日期还原为 `java.sql.Date/Timestamp`，修复 `date >= varchar`。
+- 中文关键词召回为 0：改为 2/3 元词切分；Embedding 失败时 NL2SQL 纯关键词降级。
+- 演示库中比率/派生/累计指标 `model_id` 为空导致无法命中：补绑模型。

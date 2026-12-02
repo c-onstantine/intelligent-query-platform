@@ -34,5 +34,10 @@ public class SmMeasureEntity {
     /** 不可加度量（如余额），字段预留，引擎暂不实现特殊逻辑 */
     private Integer nonAdditive;
 
+    private String nonAdditiveDimension;
+
+    /** LAST / FIRST */
+    private String nonAdditiveMode;
+
     private LocalDateTime createdAt;
 }

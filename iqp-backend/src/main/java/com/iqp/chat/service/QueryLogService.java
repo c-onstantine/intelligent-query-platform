@@ -20,6 +20,13 @@ public class QueryLogService {
     public void record(String traceId, Long userId, Long conversationId, Long messageId,
                        Long datasourceId, String routeChannel, String sqlText,
                        Long rowCount, Long elapsedMs, String status, String errorMsg) {
+        record(traceId, userId, conversationId, messageId, datasourceId, routeChannel, sqlText,
+                rowCount, elapsedMs, status, errorMsg, null);
+    }
+
+    public void record(String traceId, Long userId, Long conversationId, Long messageId,
+                       Long datasourceId, String routeChannel, String sqlText,
+                       Long rowCount, Long elapsedMs, String status, String errorMsg, String planJson) {
         try {
             QueryLogEntity entity = new QueryLogEntity();
             entity.setTraceId(traceId);
@@ -33,6 +40,7 @@ public class QueryLogService {
             entity.setElapsedMs(elapsedMs);
             entity.setStatus(status);
             entity.setErrorMsg(errorMsg);
+            entity.setPlanJson(planJson);
             queryLogMapper.insert(entity);
         } catch (Exception e) {
             log.warn("查询日志写入失败（不阻断主链路）: traceId={}, error={}", traceId, e.getMessage());

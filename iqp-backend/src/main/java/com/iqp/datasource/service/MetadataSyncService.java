@@ -204,14 +204,14 @@ public class MetadataSyncService {
         Long modelCount = semanticModelMapper.selectCount(new LambdaQueryWrapper<SemanticModelEntity>()
                 .eq(SemanticModelEntity::getTableMetaId, t.getId()));
         if (modelCount != null && modelCount > 0) {
-            log.warn("表 {}.{} 物理已不存在，但仍被 {} 个语义模型引用，跳过物理删除，请人工确认后处理",
+            log.warn("表 {}.{} 物理已不存在，但仍被 {} 个语义模型引用，仅标记失效，请人工确认后处理",
                     t.getSchemaName(), t.getTableName(), modelCount);
-            return;
         }
-        columnMetaMapper.deleteByTableMetaId(t.getId());
-        jdbcTemplate.update("DELETE FROM embedding WHERE ref_type = ? AND ref_id = ?", EmbedRefType.TABLE.name(), t.getId());
-        tableMetaMapper.hardDeleteById(t.getId());
-        log.info("物理清理孤儿表元数据: {}.{} (table_meta id={})", t.getSchemaName(), t.getTableName(), t.getId());
+        // 只标记未同步，不物理删除：保留历史指标、权限与审计引用链
+        t.setSynced(0);
+        t.setChatEnabled(0);
+        tableMetaMapper.updateById(t);
+        log.info("标记失效表元数据: {}.{} (table_meta id={})", t.getSchemaName(), t.getTableName(), t.getId());
     }
 
     private void upsertColumn(Long tableMetaId, String columnName, String dataType, String comment, boolean primaryKey) {

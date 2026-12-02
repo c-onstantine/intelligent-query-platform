@@ -36,6 +36,8 @@
             <el-radio-button label="SIMPLE">单度量</el-radio-button>
             <el-radio-button label="RATIO">比率</el-radio-button>
             <el-radio-button label="DERIVED">表达式</el-radio-button>
+            <el-radio-button label="CUMULATIVE">累计</el-radio-button>
+            <el-radio-button label="CONVERSION">转化</el-radio-button>
           </el-radio-group>
         </el-form-item>
         <el-form-item>
@@ -67,18 +69,26 @@
           </el-form-item>
         </template>
 
-        <template v-if="form.metricType === 'RATIO'">
+        <template v-if="isRatioType">
           <el-form-item>
-            <template #label>分子指标<FieldTip content="比率的分子，引用一个已创建的单度量指标（如「活跃用户数」）。指标自身固化的口径自动生效，也可在此处追加筛选" /></template>
+            <template #label>{{ form.metricType === 'CONVERSION' ? '转化分子' : '分子指标' }}<FieldTip content="比率的分子，引用一个已创建的指标（如「活跃用户数」）。转化指标同样使用分子/分母口径" /></template>
             <AppSelect v-model="form.numeratorMeasure" :options="metricOptions" filterable width="100%"
               placeholder="选择指标" @change="onNumChange" />
           </el-form-item>
           <el-form-item>
-            <template #label>分母指标<FieldTip content="比率的分母，引用一个已创建的单度量指标（如「用户总数」）。分母为 0 时结果为空而非报错" /></template>
+            <template #label>{{ form.metricType === 'CONVERSION' ? '转化分母' : '分母指标' }}<FieldTip content="比率的分母，引用一个已创建的指标（如「用户总数」）。分母为 0 时结果为空而非报错" /></template>
             <AppSelect v-model="form.denominatorMeasure" :options="metricOptions" filterable width="100%"
               placeholder="选择指标" @change="onDenChange" />
           </el-form-item>
           <div class="form-tip">分子分母可引用不同模型（须同一数据源）；比率自带除零保护</div>
+          <template v-if="form.metricType === 'CONVERSION'">
+            <el-form-item label="转化实体">
+              <AppInput v-model="form.conversionEntity" placeholder="如 user_id / order_id，可选" />
+            </el-form-item>
+            <el-form-item label="转化窗口（天）">
+              <el-input-number v-model="form.conversionWindowDays" :min="1" :max="365" style="width: 100%" />
+            </el-form-item>
+          </template>
 
           <el-form-item>
             <template #label>分子口径筛选器<FieldTip content="追加在分子指标口径之上的过滤条件，只作用于分子。如分子是「订单总数」时追加 status=paid，得到「已支付订单占比」的分子" /></template>
@@ -133,9 +143,9 @@
 
         <template v-if="form.metricType === 'DERIVED'">
           <el-form-item>
-            <template #label>表达式<FieldTip content="用方括号引用其它指标名做四则运算，如 [active_users] / [total_users] * 100。支持 + - * / ( )" /></template>
-            <AppInput v-model="form.expression" type="textarea" :rows="3" placeholder="如 [近30天GMV] / [近30天活跃用户数] * 100" />
-            <div class="form-tip">用方括号引用其它指标；支持 + - * / ( ) 四则运算</div>
+            <template #label>表达式<FieldTip content="用方括号引用其它指标名做四则运算，如 [active_users] / [total_users] * 100。支持 + - * / ( ) 与 ROUND/ABS/GREATEST/LEAST/COALESCE" /></template>
+            <AppInput v-model="form.expression" type="textarea" :rows="3" placeholder="如 ROUND([近30天GMV] / [近30天活跃用户数], 2)" />
+            <div class="form-tip">用方括号引用其它指标；支持 + - * / ( ) 与 ROUND/ABS/GREATEST/LEAST/COALESCE</div>
           </el-form-item>
           <el-form-item>
             <template #label>插入引用<FieldTip content="快速插入已创建的指标名到表达式，方括号自动补全" /></template>
@@ -144,6 +154,31 @@
           </el-form-item>
         </template>
 
+        <template v-if="form.metricType === 'CUMULATIVE'">
+          <el-form-item>
+            <template #label>基础指标<FieldTip content="累计指标基于一个已启用的单度量指标做时间窗口累计，如「销售额 YTD」" /></template>
+            <AppSelect v-model="form.measureName" :options="metricOptions" filterable width="100%"
+              placeholder="选择基础指标" />
+          </el-form-item>
+          <el-form-item label="累计方式">
+            <el-select v-model="form.cumulativeType" style="width: 100%">
+              <el-option label="月初至今 MTD" value="MTD" />
+              <el-option label="年初至今 YTD" value="YTD" />
+              <el-option label="滚动窗口 ROLLING" value="ROLLING" />
+            </el-select>
+          </el-form-item>
+          <el-form-item v-if="form.cumulativeType === 'ROLLING'" label="滚动天数">
+            <el-input-number v-model="form.cumulativeWindow" :min="1" :max="365" style="width: 100%" />
+          </el-form-item>
+        </template>
+
+        <el-form-item label="单位 / 格式">
+          <div style="display:flex;gap:8px;width:100%">
+            <AppInput v-model="form.unit" placeholder="单位，如 元 / %" />
+            <AppSelect v-model="form.format" :options="formatOptions" placeholder="格式" width="140px" />
+            <el-input-number v-model="form.decimalScale" :min="0" :max="6" placeholder="小数位" style="width:140px" />
+          </div>
+        </el-form-item>
         <el-form-item label="负责人"><AppInput v-model="form.owner" placeholder="可选" /></el-form-item>
         <el-form-item>
           <template #label>标签<FieldTip content="逗号分隔的业务关键词，拼入向量文本提升召回命中率。如「账户,用户,活跃」。建议 2-3 个" /></template>
@@ -196,14 +231,26 @@ const revectorizing = ref(false)
 const TYPE_MAP = {
   SIMPLE: { text: '单度量', type: 'primary' },
   RATIO: { text: '比率', type: 'warning' },
-  DERIVED: { text: '表达式', type: 'success' }
+  DERIVED: { text: '表达式', type: 'success' },
+  CUMULATIVE: { text: '累计', type: 'info' },
+  CONVERSION: { text: '转化', type: 'danger' }
 }
 
 const typeOptions = [
   { label: '单度量', value: 'SIMPLE' },
   { label: '比率', value: 'RATIO' },
-  { label: '表达式', value: 'DERIVED' }
+  { label: '表达式', value: 'DERIVED' },
+  { label: '累计', value: 'CUMULATIVE' },
+  { label: '转化', value: 'CONVERSION' }
 ]
+
+const formatOptions = [
+  { label: '数值', value: 'number' },
+  { label: '百分比', value: 'percent' },
+  { label: '金额', value: 'currency' }
+]
+
+const isRatioType = computed(() => form.metricType === 'RATIO' || form.metricType === 'CONVERSION')
 
 const columns = [
   { prop: 'name', label: '指标名', minWidth: 150, showOverflowTooltip: true },
@@ -248,7 +295,9 @@ function emptyForm() {
     id: null, name: '', label: '', description: '',
     metricType: 'SIMPLE', modelId: null,
     measureName: '', numeratorMeasure: '', denominatorMeasure: '', expression: '',
+    cumulativeType: 'MTD', cumulativeWindow: 30, conversionEntity: '', conversionWindowDays: 7,
     metricFilters: [], numeratorFilters: [], denominatorFilters: [],
+    unit: '', format: 'number', decimalScale: 2,
     owner: '', tags: '', enabled: 1
   }
 }
@@ -270,7 +319,12 @@ async function load() {
 
 function defineText(row) {
   if (row.metricType === 'SIMPLE') return row.measureName || '-'
-  if (row.metricType === 'RATIO') return `${row.numeratorMeasure} / ${row.denominatorMeasure}`
+  if (row.metricType === 'RATIO' || row.metricType === 'CONVERSION') {
+    return `${row.numeratorMeasure} / ${row.denominatorMeasure}`
+  }
+  if (row.metricType === 'CUMULATIVE') {
+    return `${row.measureName} · ${row.cumulativeType || 'MTD'}${row.cumulativeWindow ? ' · ' + row.cumulativeWindow + '天' : ''}`
+  }
   return row.expression || '-'
 }
 
@@ -314,7 +368,7 @@ async function openEdit(row) {
   if (form.modelId) {
     modelDetail.value = await getSemanticModel(form.modelId)
   }
-  if (row.metricType === 'RATIO') {
+  if (row.metricType === 'RATIO' || row.metricType === 'CONVERSION') {
     await onNumChange()
     await onDenChange()
   }
@@ -348,17 +402,34 @@ async function save() {
     ElMessage.warning('指标名、业务名称为必填')
     return
   }
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(form.name)) {
+    ElMessage.warning('指标名仅允许字母、数字、下划线，且不能以数字开头')
+    return
+  }
   if (form.metricType === 'SIMPLE' && !form.measureName) {
     ElMessage.warning('请选择度量')
     return
   }
-  if (form.metricType === 'RATIO' && (!form.numeratorMeasure || !form.denominatorMeasure)) {
+  if (isRatioType.value && (!form.numeratorMeasure || !form.denominatorMeasure)) {
     ElMessage.warning('请选择分子、分母指标')
+    return
+  }
+  if (form.metricType === 'CUMULATIVE' && !form.measureName) {
+    ElMessage.warning('请选择累计指标的基础指标')
     return
   }
   if (form.metricType === 'DERIVED' && !form.expression) {
     ElMessage.warning('请填写表达式')
     return
+  }
+  if (form.metricType === 'DERIVED') {
+    const refs = [...form.expression.matchAll(/\[([^\]]+)\]/g)].map(m => m[1].trim())
+    const known = new Set(refMetrics.value.map(m => m.name))
+    const unknown = refs.filter(r => !known.has(r))
+    if (unknown.length) {
+      ElMessage.warning('表达式引用了不存在的指标：' + unknown.join('、'))
+      return
+    }
   }
   if (form.metricType === 'SIMPLE' && !form.modelId) {
     ElMessage.warning('请选择语义模型')
@@ -373,8 +444,8 @@ async function save() {
     const body = {
       ...form,
       metricFilters: form.metricType === 'SIMPLE' ? toJson(form.metricFilters) : null,
-      numeratorFilters: form.metricType === 'RATIO' ? toJson(form.numeratorFilters) : null,
-      denominatorFilters: form.metricType === 'RATIO' ? toJson(form.denominatorFilters) : null
+      numeratorFilters: isRatioType.value ? toJson(form.numeratorFilters) : null,
+      denominatorFilters: isRatioType.value ? toJson(form.denominatorFilters) : null
     }
     delete body.id
     if (form.id) {

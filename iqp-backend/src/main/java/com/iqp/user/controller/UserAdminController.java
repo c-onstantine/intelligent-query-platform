@@ -42,6 +42,7 @@ public class UserAdminController {
     private final JdbcTemplate jdbcTemplate;
     private final AdminGuardService adminGuardService;
     private final AuthorizationService authorizationService;
+    private final com.iqp.security.service.AuditLogService auditLogService;
 
     @Data
     public static class UserRow {
@@ -179,6 +180,7 @@ public class UserAdminController {
         }
         SysUser user = require(id);
         user.setStatus(status);
+        bumpTokenVersion(user);
         user.setUpdatedAt(LocalDateTime.now());
         userMapper.updateById(user);
         adminGuardService.ensureAdminExists();
@@ -191,6 +193,8 @@ public class UserAdminController {
     public R<Void> resetPassword(@PathVariable Long id, @RequestBody @Valid PasswordReq req) {
         SysUser user = require(id);
         user.setPassword(passwordEncoder.encode(req.getPassword()));
+        bumpTokenVersion(user);
+        auditLogService.record(CurrentUser.require(), "USER_PASSWORD_RESET", String.valueOf(id), null, null);
         user.setUpdatedAt(LocalDateTime.now());
         userMapper.updateById(user);
         return R.ok();
@@ -234,6 +238,10 @@ public class UserAdminController {
     @Data
     public static class RolesReq {
         private List<Long> roleIds;
+    }
+
+    private static void bumpTokenVersion(SysUser user) {
+        user.setTokenVersion((user.getTokenVersion() == null ? 0 : user.getTokenVersion()) + 1);
     }
 
     private SysUser require(Long id) {

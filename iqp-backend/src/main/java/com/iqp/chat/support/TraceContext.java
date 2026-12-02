@@ -17,4 +17,7 @@ public class TraceContext {
     private Long conversationId;
 
     private Long userId;
+
+    /** 语义层查询计划 JSON，写入 query_log.plan_json */
+    private String planJson;
 }

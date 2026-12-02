@@ -17,6 +17,7 @@ public class SysUser {
 
     private String username;
 
+    @com.fasterxml.jackson.annotation.JsonIgnore
     private String password;
 
     private String nickname;
@@ -27,7 +28,10 @@ public class SysUser {
 
     /** filter_tree 系统变量 ${user.department} 数据基础 */
     private String department;
-
+    private Integer failedAttempts;
+    private java.time.LocalDateTime lockedUntil;
+    private Integer tokenVersion;
+    private java.time.LocalDateTime lastLoginAt;
     @TableLogic
     private Integer deleted;
 

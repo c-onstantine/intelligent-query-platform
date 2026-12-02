@@ -61,6 +61,21 @@ public final class DialectHints {
         return dbType != null && CONNECTABLE.contains(dbType.toUpperCase());
     }
 
+    /** 时间粒度截断表达式（day/week/month/quarter/year）。 */
+    public static String dateTrunc(String dbType, String granularity, String expression) {
+        String unit = granularity == null ? "day" : granularity.toLowerCase();
+        if (MYSQL_PROTOCOL.contains(dbType == null ? "" : dbType.toUpperCase())) {
+            return switch (unit) {
+                case "week" -> "DATE_FORMAT(DATE_SUB(" + expression + ", INTERVAL WEEKDAY(" + expression + ") DAY), '%Y-%m-%d')";
+                case "month" -> "DATE_FORMAT(" + expression + ", '%Y-%m-01')";
+                case "quarter" -> "CONCAT(YEAR(" + expression + "), '-Q', QUARTER(" + expression + "))";
+                case "year" -> "DATE_FORMAT(" + expression + ", '%Y-01-01')";
+                default -> "DATE_FORMAT(" + expression + ", '%Y-%m-%d')";
+            };
+        }
+        return "DATE_TRUNC('" + unit + "', " + expression + ")";
+    }
+
     /** 标识符引用字符：MySQL 协议系反引号，其余双引号 */
     public static boolean useBackquote(String dbType) {
         return dbType != null && MYSQL_PROTOCOL.contains(dbType.toUpperCase());

@@ -133,7 +133,7 @@ public class ShareController {
         } catch (BizException e) {
             out.put("error", "数据刷新失败: " + e.getMessage());
         } catch (RuntimeException e) {
-            log.warn("分享重跑失败: token={}, error={}", token, e.getMessage());
+            log.warn("分享重跑失败: token={}, error={}", token, e.getMessage(), e);
             out.put("error", "数据刷新失败，请稍后重试");
         } finally {
             CurrentUser.clear();
@@ -270,7 +270,14 @@ public class ShareController {
         try {
             List<Object> params = new ArrayList<>();
             for (JsonNode node : objectMapper.readTree(sqlParams)) {
-                params.add(objectMapper.convertValue(node, Object.class));
+                if (node.isTextual() && node.asText().matches("\\d{4}-\\d{2}-\\d{2}")) {
+                    params.add(java.sql.Date.valueOf(node.asText()));
+                } else if (node.isTextual()
+                        && node.asText().matches("\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}:\\d{2}.*")) {
+                    params.add(java.sql.Timestamp.valueOf(node.asText().replace('T', ' ')));
+                } else {
+                    params.add(objectMapper.convertValue(node, Object.class));
+                }
             }
             return params;
         } catch (Exception e) {

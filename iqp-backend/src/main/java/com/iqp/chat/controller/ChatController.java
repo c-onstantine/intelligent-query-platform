@@ -109,14 +109,26 @@ public class ChatController {
                 try {
                     chatService.askStream(id, req.getDatasourceId(), req.getQuestion(), emitter);
                 } catch (Throwable t) {
-                    emitter.completeWithError(t);
+                    try {
+                        emitter.send(SseEmitter.event().name("error")
+                                .data(String.valueOf(t.getMessage()).replaceAll("[\\r\\n]+", " ")));
+                    } catch (Exception ignored) {
+                    }
+                    try {
+                        emitter.complete();
+                    } catch (Exception ignored) {
+                    }
                 } finally {
                     CurrentUser.clear();
                     SecurityContextHolder.clearContext();
                 }
             });
         } catch (java.util.concurrent.RejectedExecutionException e) {
-            emitter.completeWithError(e);
+            try {
+                emitter.send(SseEmitter.event().name("error").data("系统繁忙，请稍后重试"));
+            } catch (Exception ignored) {
+            }
+            emitter.complete();
         }
         return emitter;
     }

@@ -9,7 +9,7 @@ import lombok.Data;
 import java.time.LocalDateTime;
 
 /**
- * 免登录分享链接：读取时以创建人身份重跑消息 SQL（权限快照），不存明文结果。
+ * 鍏嶇櫥褰曞垎浜摼鎺ワ細璇诲彇鏃朵互鍒涘缓浜鸿韩浠介噸璺戞秷鎭?SQL锛堟潈闄愬揩鐓э級锛屼笉瀛樻槑鏂囩粨鏋溿€?
  */
 @Data
 @TableName("share_link")
@@ -25,7 +25,7 @@ public class ShareLinkEntity {
     private Long userId;
 
     private LocalDateTime expiresAt;
-
+    private LocalDateTime revokedAt;
     private Long viewCount;
 
     @TableLogic

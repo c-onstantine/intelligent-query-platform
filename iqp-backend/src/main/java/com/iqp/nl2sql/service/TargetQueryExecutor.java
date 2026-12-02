@@ -37,29 +37,34 @@ public class TargetQueryExecutor {
     }
 
     public QueryResult execute(Long datasourceId, String sql, List<Object> params, int fetchLimit) {
-        JdbcTemplate template = new JdbcTemplate(poolManager.get(datasourceId));
-        template.setQueryTimeout(properties.getSql().getQueryTimeoutSeconds());
-        int hardMax = (int) properties.getSql().getMaxRows();
-        int maxRows = fetchLimit > 0 ? Math.min(fetchLimit + 1, hardMax) : hardMax;
-        template.setMaxRows(maxRows);
+        javax.sql.DataSource dataSource = poolManager.lease(datasourceId);
+        try {
+            JdbcTemplate template = new JdbcTemplate(dataSource);
+            template.setQueryTimeout(properties.getSql().getQueryTimeoutSeconds());
+            int hardMax = (int) properties.getSql().getMaxRows();
+            int maxRows = fetchLimit > 0 ? Math.min(fetchLimit + 1, hardMax) : hardMax;
+            template.setMaxRows(maxRows);
 
-        long start = System.currentTimeMillis();
-        List<Map<String, Object>> raw = template.queryForList(sql, params != null ? params.toArray() : new Object[0]);
-        long elapsed = System.currentTimeMillis() - start;
+            long start = System.currentTimeMillis();
+            List<Map<String, Object>> raw = template.queryForList(sql, params != null ? params.toArray() : new Object[0]);
+            long elapsed = System.currentTimeMillis() - start;
 
-        QueryResult result = new QueryResult();
-        result.setElapsedMs(elapsed);
-        if (fetchLimit > 0 && raw.size() > fetchLimit) {
-            raw = new ArrayList<>(raw.subList(0, fetchLimit));
-            result.setTruncated(true);
-        }
-        if (raw.isEmpty()) {
+            QueryResult result = new QueryResult();
+            result.setElapsedMs(elapsed);
+            if (fetchLimit > 0 && raw.size() > fetchLimit) {
+                raw = new ArrayList<>(raw.subList(0, fetchLimit));
+                result.setTruncated(true);
+            }
+            if (raw.isEmpty()) {
+                return result;
+            }
+            result.setColumns(new ArrayList<>(raw.get(0).keySet()));
+            result.setRows(raw);
+            result.setRowCount(raw.size());
             return result;
+        } finally {
+            poolManager.release(datasourceId);
         }
-        result.setColumns(new ArrayList<>(raw.get(0).keySet()));
-        result.setRows(raw);
-        result.setRowCount(raw.size());
-        return result;
     }
 
     public long countExceeds(Long datasourceId, String sql, List<Object> params) {

@@ -49,7 +49,8 @@ public class ApiKeyFilter extends OncePerRequestFilter {
         String hash = sha256(apiKey.trim());
         ApiKeyEntity entity = apiKeyMapper.selectOne(new LambdaQueryWrapper<ApiKeyEntity>()
                 .eq(ApiKeyEntity::getKeyHash, hash).last("LIMIT 1"));
-        if (entity == null || entity.getStatus() == null || entity.getStatus() != 1) {
+        if (entity == null || entity.getStatus() == null || entity.getStatus() != 1
+                || (entity.getExpiresAt() != null && entity.getExpiresAt().isBefore(LocalDateTime.now()))) {
             reject(response);
             return;
         }

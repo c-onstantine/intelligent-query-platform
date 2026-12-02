@@ -19,6 +19,7 @@ import org.springframework.stereotype.Service;
 
 import java.time.LocalDate;
 import java.time.YearMonth;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -62,6 +63,21 @@ public class MetricQueryEngine {
     private final DataSourceMapper dataSourceMapper;
     private final ObjectMapper objectMapper;
 
+    /** 请求级元数据上下文：一次 build 只加载一次模型/维度/度量/join，消除循环内 N+1。 */
+    private final ThreadLocal<BuildContext> buildContext = new ThreadLocal<>();
+
+    private static final class BuildContext {
+        Long datasourceId;
+        Map<Long, SemanticModelEntity> modelById = new HashMap<>();
+        Map<String, SemanticModelEntity> modelByName = new HashMap<>();
+        Map<Long, List<SmDimensionEntity>> dimensionsByModel = new HashMap<>();
+        Map<Long, List<SmMeasureEntity>> measuresByModel = new HashMap<>();
+        List<SmJoinEntity> joins = new ArrayList<>();
+        DimRef timeRef;
+        String granularity;
+        String dbType;
+    }
+
     // ==================== 对外结构 ====================
 
     @Data
@@ -72,6 +88,10 @@ public class MetricQueryEngine {
         private TimeRange timeRange;
         private List<Filter> filters;
         private String comparison;
+        /** 同期对齐：本月 1-12 号对比上月 1-12 号（仅 MOM/YOY 有效） */
+        private Boolean alignSamePeriod;
+        /** day/week/month/quarter/year；为空则不按时间粒度聚合 */
+        private String granularity;
         private Integer limit;
     }
 
@@ -89,7 +109,8 @@ public class MetricQueryEngine {
         private String value;
     }
 
-    public record BuiltSql(String sql, List<Object> params, List<String> outputColumns) {
+    public record BuiltSql(String sql, List<Object> params, List<String> outputColumns,
+                           Map<String, Object> plan, Map<String, Object> metadata) {
     }
 
     /** inner SQL + 与 SELECT 顺序一致的展示别名列表（业务名优先，回退英文标识符） */
@@ -98,7 +119,7 @@ public class MetricQueryEngine {
 
     // ==================== 表达式树 ====================
 
-    sealed interface Expr permits Expr.Measure, Expr.Binary, Expr.Num, Expr.Call {
+    sealed interface Expr permits Expr.Measure, Expr.Binary, Expr.Num, Expr.Call, Expr.Func {
         /** 度量引用：模型名 + 聚合定义 + 指标级筛选（条件聚合 CASE WHEN） */
         record Measure(String modelKey, String agg, String column, List<Filter> filters) implements Expr {
         }
@@ -112,9 +133,54 @@ public class MetricQueryEngine {
         /** 函数包装（RATIO 分母除零保护：NULLIF(x, 0)） */
         record Call(String fn, Expr inner, String literalArg) implements Expr {
         }
+
+        /** 通用函数：ROUND / ABS / GREATEST / LEAST / COALESCE */
+        record Func(String name, List<Expr> args) implements Expr {
+        }
     }
 
-    private record ResolvedMetric(String name, String label, String mainModel, Set<String> models, Expr expr) {
+    private static class ResolvedMetric {
+        final String name;
+        final String label;
+        final String mainModel;
+        final Set<String> models;
+        final Expr expr;
+        String metricType = "SIMPLE";
+        String unit;
+        String format;
+        Integer decimalScale;
+        Set<String> allowedDimensions = Set.of();
+        String metricTimeDim;
+        String cumulativeType;
+        Integer cumulativeWindow;
+
+        ResolvedMetric(String name, String label, String mainModel, Set<String> models, Expr expr) {
+            this.name = name;
+            this.label = label;
+            this.mainModel = mainModel;
+            this.models = models;
+            this.expr = expr;
+        }
+
+        String name() {
+            return name;
+        }
+
+        String label() {
+            return label;
+        }
+
+        String mainModel() {
+            return mainModel;
+        }
+
+        Set<String> models() {
+            return models;
+        }
+
+        Expr expr() {
+            return expr;
+        }
     }
 
     private record DimRef(String model, String dim) {
@@ -123,14 +189,21 @@ public class MetricQueryEngine {
     // ==================== 主入口 ====================
 
     public BuiltSql build(Long datasourceId, QueryRequest req) {
+        beginContext(datasourceId);
+        try {
+            return buildInternal(datasourceId, req);
+        } finally {
+            buildContext.remove();
+        }
+    }
+
+    private BuiltSql buildInternal(Long datasourceId, QueryRequest req) {
         if (req == null || req.getMetrics() == null || req.getMetrics().isEmpty()) {
             throw new BizException("至少指定一个指标");
         }
         List<String> metricNames = dedup(req.getMetrics());
         String comparison = normalizeComparison(req.getComparison());
-        if (comparison != null && metricNames.size() > 1) {
-            throw new BizException("同环比一次只支持一个指标");
-        }
+        String granularity = normalizeGranularity(req.getGranularity());
 
         // 1. 解析指标（递归 + 环检测）
         List<ResolvedMetric> resolved = new ArrayList<>();
@@ -164,9 +237,7 @@ public class MetricQueryEngine {
         // 维度业务名（输出列用中文标签展示，无标签回退维度名）
         Map<String, String> dimLabels = new HashMap<>();
         for (DimRef dr : dimRefs.values()) {
-            SmDimensionEntity dim = dimensionMapper.selectOne(new LambdaQueryWrapper<SmDimensionEntity>()
-                    .eq(SmDimensionEntity::getModelId, requireModelByName(dr.model()).getId())
-                    .eq(SmDimensionEntity::getName, dr.dim()).last("LIMIT 1"));
+            SmDimensionEntity dim = findDimension(requireModelByName(dr.model()), dr.dim());
             if (dim != null && dim.getLabel() != null && !dim.getLabel().isBlank()) {
                 dimLabels.put(dr.model() + "." + dr.dim(), dim.getLabel().trim());
             }
@@ -177,10 +248,33 @@ public class MetricQueryEngine {
         } else {
             String rootModel = resolved.get(0).mainModel();
             SemanticModelEntity root = requireModelByName(rootModel);
-            if (root.getDefaultTimeDim() != null && !root.getDefaultTimeDim().isBlank()) {
-                requireDimension(root, root.getDefaultTimeDim());
-                timeRef = new DimRef(rootModel, root.getDefaultTimeDim());
+            String preferred = resolved.get(0).metricTimeDim;
+            String timeDim = preferred != null && !preferred.isBlank()
+                    ? preferred : root.getDefaultTimeDim();
+            if (timeDim != null && !timeDim.isBlank()) {
+                requireDimension(root, timeDim);
+                timeRef = new DimRef(rootModel, timeDim);
             }
+        }
+        if (granularity != null) {
+            if (timeRef == null) {
+                throw new BizException(400, "时间粒度查询需要时间维度，请为指标配置 metricTimeDim 或模型默认时间维度");
+            }
+            boolean present = false;
+            for (DimRef d : dimRefs.values()) {
+                if (d.model().equals(timeRef.model()) && d.dim().equals(timeRef.dim())) {
+                    present = true;
+                    break;
+                }
+            }
+            if (!present) {
+                dimRefs.put(timeRef.model() + "." + timeRef.dim(), timeRef);
+            }
+        }
+        BuildContext held = ctx();
+        if (held != null) {
+            held.timeRef = timeRef;
+            held.granularity = granularity;
         }
         LinkedHashMap<String, DimRef> filterRefs = new LinkedHashMap<>();
         if (req.getFilters() != null) {
@@ -191,6 +285,7 @@ public class MetricQueryEngine {
                 filterRefs.put(f.getDim().trim(), resolveDimRef(f.getDim().trim(), involved));
             }
         }
+        validateAllowedDimensions(resolved, dimRefs, filterRefs, timeRef);
 
         // 4. 时间区间
         LocalDate start = null;
@@ -229,7 +324,7 @@ public class MetricQueryEngine {
             List<Object> curParams = new ArrayList<>();
             InnerSql curInner = buildInnerSql(qc, resolved, dimRefs, dimLabels, plan, timeRef, start, end,
                     req.getFilters(), filterRefs, curParams, limit, false);
-            LocalDate[] prev = shift(start, end, comparison);
+            LocalDate[] prev = shift(start, end, comparison, Boolean.TRUE.equals(req.getAlignSamePeriod()));
             List<Object> prevParams = new ArrayList<>();
             InnerSql prevInner = buildInnerSql(qc, resolved, dimRefs, dimLabels, plan, timeRef, prev[0], prev[1],
                     req.getFilters(), filterRefs, prevParams, limit, false);
@@ -237,39 +332,173 @@ public class MetricQueryEngine {
             params.addAll(prevParams);
 
             List<String> dimAliases = curInner.aliases();
-            // 同环比一次只支持一个指标（build 入口已校验），其展示别名即 aliases 末位
-            String metricAlias = dimAliases.get(dimAliases.size() - 1);
+            int dimCount = dimRefs.size();
+            List<String> metricAliases = dimAliases.subList(dimCount, dimAliases.size());
             StringBuilder sql = new StringBuilder("SELECT ");
-            List<String> dimAliasesOut = dimAliases.subList(0, dimAliases.size() - 1);
             List<String> cols = new ArrayList<>();
-            for (String d : dimAliasesOut) {
+            for (String d : dimAliases.subList(0, dimCount)) {
                 cols.add("cur." + quoteDisplay(d, qc) + " AS " + quoteDisplay(d, qc));
             }
-            cols.add("cur." + quoteDisplay(metricAlias, qc) + " AS cur_value");
-            cols.add("prev." + quoteDisplay(metricAlias, qc) + " AS prev_value");
-            cols.add("(cur." + quoteDisplay(metricAlias, qc) + " - prev." + quoteDisplay(metricAlias, qc) + ") AS change_value");
-            cols.add("(CAST((" + "cur." + quoteDisplay(metricAlias, qc) + " - prev."
-                    + quoteDisplay(metricAlias, qc) + ") AS DECIMAL(38,10)) / NULLIF(prev."
-                    + quoteDisplay(metricAlias, qc) + ", 0)) AS change_rate");
+            List<String> output = new ArrayList<>(dimAliases.subList(0, dimCount));
+            for (int i = 0; i < metricAliases.size(); i++) {
+                String metricAlias = metricAliases.get(i);
+                if (metricAliases.size() == 1) {
+                    cols.add("cur." + quoteDisplay(metricAlias, qc) + " AS cur_value");
+                    cols.add("prev." + quoteDisplay(metricAlias, qc) + " AS prev_value");
+                    cols.add("(cur." + quoteDisplay(metricAlias, qc) + " - prev."
+                            + quoteDisplay(metricAlias, qc) + ") AS change_value");
+                    cols.add("(CAST((cur." + quoteDisplay(metricAlias, qc) + " - prev."
+                            + quoteDisplay(metricAlias, qc) + ") AS DECIMAL(38,10)) / NULLIF(prev."
+                            + quoteDisplay(metricAlias, qc) + ", 0)) AS change_rate");
+                    output.addAll(List.of("cur_value", "prev_value", "change_value", "change_rate"));
+                } else {
+                    String base = resolved.get(i).name;
+                    cols.add("cur." + quoteDisplay(metricAlias, qc) + " AS " + qc + base + "_cur" + qc);
+                    cols.add("prev." + quoteDisplay(metricAlias, qc) + " AS " + qc + base + "_prev" + qc);
+                    cols.add("(CAST((cur." + quoteDisplay(metricAlias, qc) + " - prev."
+                            + quoteDisplay(metricAlias, qc) + ") AS DECIMAL(38,10)) / NULLIF(prev."
+                            + quoteDisplay(metricAlias, qc) + ", 0)) AS " + qc + base + "_change_rate" + qc);
+                    output.addAll(List.of(base + "_cur", base + "_prev", base + "_change_rate"));
+                }
+            }
             sql.append(String.join(", ", cols));
             sql.append(" FROM (").append(curInner.sql()).append(") cur LEFT JOIN (").append(prevInner.sql()).append(") prev ON ");
             List<String> on = new ArrayList<>();
-            for (String d : dimAliases.subList(0, dimAliases.size() - 1)) {
+            for (String d : dimAliases.subList(0, dimCount)) {
                 on.add("cur." + quoteDisplay(d, qc) + " = prev." + quoteDisplay(d, qc));
             }
             sql.append(on.isEmpty() ? "1=1" : String.join(" AND ", on));
             sql.append(" LIMIT ").append(limit);
-            List<String> output = new ArrayList<>(dimAliases.subList(0, dimAliases.size() - 1));
-            output.addAll(List.of("cur_value", "prev_value", "change_value", "change_rate"));
-            return new BuiltSql(sql.toString(), params, output);
+            return new BuiltSql(sql.toString(), params, output, buildPlanView(resolved, plan, dimRefs, timeRef, granularity),
+                    buildMetadata(resolved, granularity));
         }
 
         InnerSql inner = buildInnerSql(qc, resolved, dimRefs, dimLabels, plan, timeRef, start, end,
                 req.getFilters(), filterRefs, params, limit, true);
-        return new BuiltSql(inner.sql(), params, inner.aliases());
+        return new BuiltSql(inner.sql(), params, inner.aliases(),
+                buildPlanView(resolved, plan, dimRefs, timeRef, granularity), buildMetadata(resolved, granularity));
     }
 
     // ==================== inner SQL ====================
+
+    private String emitMetric(ResolvedMetric metric, JoinPlan plan, String qc, List<Object> params,
+                              DimRef timeRef, Map<String, DimRef> dimRefs) {
+        String base = emit(metric.expr(), plan, qc, params);
+        if (metric.cumulativeType == null || metric.cumulativeType.isBlank()) {
+            return base;
+        }
+        if (timeRef == null) {
+            throw new BizException("累计指标 " + metric.name + " 必须指定时间维度");
+        }
+        String timeCol = plan.aliasOf(timeRef.model()) + "." + q(timeRef.dim(), qc);
+        BuildContext held = ctx();
+        String groupedTime = held != null && held.granularity != null
+                ? dateTrunc(held.granularity, timeCol) : timeCol;
+        String partition;
+        switch (metric.cumulativeType.toUpperCase()) {
+            case "MTD" -> partition = dateTrunc("month", groupedTime);
+            case "YTD" -> partition = dateTrunc("year", groupedTime);
+            case "ROLLING" -> partition = "1";
+            default -> throw new BizException("累计方式仅支持 MTD/YTD/ROLLING");
+        }
+        int window = metric.cumulativeWindow == null ? 30 : Math.max(1, metric.cumulativeWindow);
+        String frame = "ROLLING".equalsIgnoreCase(metric.cumulativeType)
+                ? window + " PRECEDING" : "UNBOUNDED PRECEDING";
+        return "SUM(" + base + ") OVER (PARTITION BY " + partition + " ORDER BY " + groupedTime
+                + " ROWS BETWEEN " + frame + " AND CURRENT ROW)";
+    }
+
+    private String dateTrunc(String granularity, String expression) {
+        BuildContext held = ctx();
+        return DialectHints.dateTrunc(held == null ? null : held.dbType, granularity, expression);
+    }
+
+    private String normalizeGranularity(String granularity) {
+        if (granularity == null || granularity.isBlank()) {
+            return null;
+        }
+        String value = granularity.trim().toLowerCase();
+        if (!Set.of("day", "week", "month", "quarter", "year").contains(value)) {
+            throw new BizException(400, "时间粒度仅支持 day/week/month/quarter/year");
+        }
+        return value;
+    }
+
+    private void validateAllowedDimensions(List<ResolvedMetric> metrics, Map<String, DimRef> dims,
+                                           Map<String, DimRef> filters, DimRef timeRef) {
+        for (ResolvedMetric metric : metrics) {
+            if (metric.allowedDimensions == null || metric.allowedDimensions.isEmpty()) {
+                continue;
+            }
+            for (DimRef ref : dims.values()) {
+                assertAllowed(metric, ref, "维度");
+            }
+            for (DimRef ref : filters.values()) {
+                assertAllowed(metric, ref, "筛选维度");
+            }
+            if (timeRef != null) {
+                assertAllowed(metric, timeRef, "时间维度");
+            }
+        }
+    }
+
+    private void assertAllowed(ResolvedMetric metric, DimRef ref, String kind) {
+        if (metric.allowedDimensions.contains(ref.dim())
+                || metric.allowedDimensions.contains(ref.model() + "." + ref.dim())
+                || metric.allowedDimensions.contains("metric_time")) {
+            return;
+        }
+        throw new BizException(400, "指标 " + metric.name + " 不允许按" + kind + " " + ref.dim() + " 查询");
+    }
+
+    private Map<String, Object> buildPlanView(List<ResolvedMetric> metrics, JoinPlan plan,
+                                               Map<String, DimRef> dims, DimRef timeRef, String granularity) {
+        Map<String, Object> view = new LinkedHashMap<>();
+        view.put("models", new ArrayList<>(plan.aliases().keySet()));
+        view.put("aliases", plan.aliases());
+        List<Map<String, Object>> edges = new ArrayList<>();
+        for (SmJoinEntity e : plan.edges()) {
+            Map<String, Object> edge = new LinkedHashMap<>();
+            edge.put("leftModelId", e.getLeftModelId());
+            edge.put("rightModelId", e.getRightModelId());
+            edge.put("leftColumn", e.getLeftColumn());
+            edge.put("rightColumn", e.getRightColumn());
+            edge.put("joinType", e.getJoinType());
+            edge.put("relationship", e.getRelationship() == null ? "MANY_TO_ONE" : e.getRelationship());
+            edges.add(edge);
+        }
+        view.put("joinEdges", edges);
+        view.put("dimensions", dims.keySet());
+        view.put("timeDim", timeRef == null ? null : timeRef.model() + "." + timeRef.dim());
+        view.put("granularity", granularity);
+        List<Map<String, Object>> metricViews = new ArrayList<>();
+        for (ResolvedMetric metric : metrics) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("name", metric.name);
+            item.put("type", metric.metricType);
+            item.put("mainModel", metric.mainModel);
+            item.put("expression", metric.expr.toString());
+            metricViews.add(item);
+        }
+        view.put("metrics", metricViews);
+        return view;
+    }
+
+    private Map<String, Object> buildMetadata(List<ResolvedMetric> metrics, String granularity) {
+        List<Map<String, Object>> items = new ArrayList<>();
+        for (ResolvedMetric metric : metrics) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("name", metric.name);
+            item.put("unit", metric.unit);
+            item.put("format", metric.format);
+            item.put("decimalScale", metric.decimalScale);
+            items.add(item);
+        }
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("metrics", items);
+        meta.put("granularity", granularity);
+        return meta;
+    }
 
     private InnerSql buildInnerSql(String qc, List<ResolvedMetric> resolved, Map<String, DimRef> dimRefs,
                                   Map<String, String> dimLabels, JoinPlan plan, DimRef timeRef,
@@ -284,15 +513,15 @@ public class MetricQueryEngine {
             DimRef dr = e.getValue();
             // 输出列用维度业务名（中文），重名/非法回退维度名
             String alias = displayAlias(dimLabels.get(dr.model() + "." + dr.dim()), dimAlias(e.getKey()), used);
-            String col = dimColumnExpr(dr, plan, qc);
+            String col = dimColumnExpr(dr, plan, qc, params);
             selects.add(col + " AS " + quoteDisplay(alias, qc));
             aliases.add(alias);
-            groups.add(col);
+            groups.add(quoteDisplay(alias, qc));
         }
         for (ResolvedMetric m : resolved) {
             // 输出列用指标业务名（中文），重名/非法回退指标名
             String alias = displayAlias(m.label(), m.name(), used);
-            selects.add(emit(m.expr(), plan, qc, params) + " AS " + quoteDisplay(alias, qc));
+            selects.add(emitMetric(m, plan, qc, params, timeRef, dimRefs) + " AS " + quoteDisplay(alias, qc));
             aliases.add(alias);
         }
         StringBuilder sql = new StringBuilder("SELECT ").append(String.join(", ", selects));
@@ -317,7 +546,7 @@ public class MetricQueryEngine {
                     throw new BizException("不支持的过滤操作符: " + op);
                 }
                 DimRef dr = filterRefs.get(f.getDim().trim());
-                String col = dimColumnExpr(dr, plan, qc);
+                String col = plan.aliasOf(dr.model()) + "." + q(dr.dim(), qc);
                 if ("IN".equals(op)) {
                     String[] values = f.getValue() == null ? new String[0] : f.getValue().split(",");
                     if (values.length == 0) {
@@ -363,21 +592,20 @@ public class MetricQueryEngine {
 
     private boolean isTimeDimension(DimRef dr) {
         SemanticModelEntity model = requireModelByName(dr.model());
-        SmDimensionEntity dim = dimensionMapper.selectOne(new LambdaQueryWrapper<SmDimensionEntity>()
-                .eq(SmDimensionEntity::getModelId, model.getId())
-                .eq(SmDimensionEntity::getName, dr.dim())
-                .last("LIMIT 1"));
+        SmDimensionEntity dim = findDimension(model, dr.dim());
         return dim != null && DimType.TIME.name().equalsIgnoreCase(dim.getDimType());
     }
 
     /** 维度列表达式：enumDict 存在时编译为 CASE WHEN 值翻译（分组键 = 翻译后标签） */
-    private String dimColumnExpr(DimRef dr, JoinPlan plan, String qc) {
+    private String dimColumnExpr(DimRef dr, JoinPlan plan, String qc, List<Object> params) {
         String col = plan.aliasOf(dr.model()) + "." + q(dr.dim(), qc);
         SemanticModelEntity model = requireModelByName(dr.model());
-        SmDimensionEntity dim = dimensionMapper.selectOne(new LambdaQueryWrapper<SmDimensionEntity>()
-                .eq(SmDimensionEntity::getModelId, model.getId())
-                .eq(SmDimensionEntity::getName, dr.dim())
-                .last("LIMIT 1"));
+        SmDimensionEntity dim = findDimension(model, dr.dim());
+        BuildContext held = ctx();
+        if (held != null && held.granularity != null && held.timeRef != null
+                && held.timeRef.model().equals(dr.model()) && held.timeRef.dim().equals(dr.dim())) {
+            return dateTrunc(held.granularity, col);
+        }
         if (dim == null || dim.getEnumDict() == null || dim.getEnumDict().isBlank()) {
             return col;
         }
@@ -393,8 +621,9 @@ public class MetricQueryEngine {
                 if (value == null || value.isBlank() || label == null) {
                     continue;
                 }
-                sb.append(" WHEN '").append(SqlLiterals.escape(value)).append("' THEN '")
-                        .append(SqlLiterals.escape(label)).append("'");
+                sb.append(" WHEN ? THEN ?");
+                params.add(value);
+                params.add(label);
             }
             sb.append(" ELSE ").append(col).append(" END");
             return sb.toString();
@@ -468,6 +697,10 @@ public class MetricQueryEngine {
         if (expr instanceof Expr.Call c) {
             return c.fn() + "(" + emit(c.inner(), plan, qc, params) + ", " + c.literalArg() + ")";
         }
+        if (expr instanceof Expr.Func f) {
+            List<String> args = f.args().stream().map(a -> emit(a, plan, qc, params)).toList();
+            return f.name() + "(" + String.join(", ", args) + ")";
+        }
         throw new BizException("表达式生成失败");
     }
 
@@ -476,6 +709,22 @@ public class MetricQueryEngine {
     /** 保存期静态校验：按查询时同一套解析逻辑检查类型、引用、度量与循环引用 */
     public void validateResolvable(String metricName) {
         resolveMetric(metricName, new LinkedHashSet<>());
+    }
+
+    /** 保存期全链路试编译：解析 + join + SQL 生成一次完成，把错误前移到配置期。 */
+    public void validateCompiled(String metricName, Long datasourceId) {
+        if (datasourceId == null) {
+            throw new BizException("无法确定指标所属数据源");
+        }
+        QueryRequest request = new QueryRequest();
+        request.setMetrics(List.of(metricName));
+        request.setLimit(0);
+        beginContext(datasourceId);
+        try {
+            buildInternal(datasourceId, request);
+        } finally {
+            buildContext.remove();
+        }
     }
 
     private ResolvedMetric resolveMetric(String name, Set<String> path) {
@@ -491,15 +740,74 @@ public class MetricQueryEngine {
             if (metric.getEnabled() == null || metric.getEnabled() != 1) {
                 throw new BizException("指标 " + name + " 已停用");
             }
-            return switch (metric.getMetricType()) {
+            ResolvedMetric resolved = switch (metric.getMetricType()) {
                 case "SIMPLE" -> resolveSimple(metric);
                 case "RATIO" -> resolveRatio(metric, path);
                 case "DERIVED" -> resolveDerived(metric, path);
+                case "CUMULATIVE" -> resolveCumulative(metric, path);
+                case "CONVERSION" -> resolveConversion(metric, path);
                 default -> throw new BizException("非法指标类型: " + metric.getMetricType());
             };
+            resolved.metricType = metric.getMetricType();
+            resolved.unit = metric.getUnit();
+            resolved.format = metric.getFormat();
+            resolved.decimalScale = metric.getDecimalScale();
+            resolved.allowedDimensions = parseAllowedDimensions(metric.getAllowedDimensions());
+            resolved.metricTimeDim = metric.getMetricTimeDim();
+            return resolved;
         } finally {
             path.remove(name);
         }
+    }
+
+    private ResolvedMetric resolveCumulative(MetricEntity metric, Set<String> path) {
+        String baseName = metric.getMeasureName();
+        if (baseName == null || baseName.isBlank()) {
+            throw new BizException("累计指标必须配置 base metric（measureName 字段）");
+        }
+        ResolvedMetric base = resolveMetric(baseName.trim(), path);
+        if (!"SIMPLE".equals(base.metricType)) {
+            throw new BizException("累计指标的 base metric 必须是 SIMPLE 指标: " + baseName);
+        }
+        ResolvedMetric resolved = new ResolvedMetric(metric.getName(), metric.getLabel(),
+                base.mainModel(), base.models(), base.expr());
+        resolved.cumulativeType = metric.getCumulativeType() == null ? "MTD" : metric.getCumulativeType();
+        resolved.cumulativeWindow = metric.getCumulativeWindow();
+        return resolved;
+    }
+
+    private ResolvedMetric resolveConversion(MetricEntity metric, Set<String> path) {
+        ResolvedMetric resolved = resolveRatio(metric, path);
+        resolved.metricType = "CONVERSION";
+        return resolved;
+    }
+
+    private static Set<String> parseAllowedDimensions(String json) {
+        if (json == null || json.isBlank()) {
+            return Set.of();
+        }
+        Set<String> out = new LinkedHashSet<>();
+        String text = json.trim();
+        try {
+            JsonNode node = new com.fasterxml.jackson.databind.ObjectMapper().readTree(text);
+            if (node.isArray()) {
+                node.forEach(n -> {
+                    String value = n.asText(null);
+                    if (value != null && !value.isBlank()) {
+                        out.add(value.trim());
+                    }
+                });
+                return out;
+            }
+        } catch (Exception ignored) {
+            // 兼容逗号分隔
+        }
+        for (String part : text.split(",")) {
+            if (!part.isBlank()) {
+                out.add(part.trim());
+            }
+        }
+        return out;
     }
 
     private ResolvedMetric resolveSimple(MetricEntity metric) {
@@ -609,6 +917,10 @@ public class MetricQueryEngine {
             collectInto(b.right(), out);
         } else if (expr instanceof Expr.Call c) {
             collectInto(c.inner(), out);
+        } else if (expr instanceof Expr.Func f) {
+            for (Expr arg : f.args()) {
+                collectInto(arg, out);
+            }
         }
     }
 
@@ -623,6 +935,13 @@ public class MetricQueryEngine {
         }
         if (aggFn == AggFunction.NONE && filters != null && !filters.isEmpty()) {
             throw new BizException("不聚合度量 " + measure.getName() + " 不支持指标级筛选");
+        }
+        // 半累加度量（余额、库存）：跨期不能 SUM，按 LAST/FIRST 取期末/期初快照。
+        if (measure.getNonAdditive() != null && measure.getNonAdditive() == 1
+                && aggFn != AggFunction.NONE && aggFn != AggFunction.COUNT
+                && aggFn != AggFunction.COUNT_DISTINCT) {
+            String mode = measure.getNonAdditiveMode() == null ? "LAST" : measure.getNonAdditiveMode();
+            aggFn = "FIRST".equalsIgnoreCase(mode) ? AggFunction.MIN : AggFunction.MAX;
         }
         return new Expr.Measure(modelKey, aggFn.name(), measure.getColumnName(), filters);
     }
@@ -693,6 +1012,22 @@ public class MetricQueryEngine {
             return new DimRef(hits.get(0), ref);
         }
         if (hits.isEmpty()) {
+            // 业务标签兜底：LLM/前端常传中文维度标签（如“区域”→“region”）
+            for (String modelKey : involved) {
+                SemanticModelEntity model = requireModelByName(modelKey);
+                for (SmDimensionEntity dim : dimensionsOf(model)) {
+                    if (dim.getLabel() != null && dim.getLabel().trim().equalsIgnoreCase(ref)
+                            && dim.getName() != null) {
+                        return new DimRef(modelKey, dim.getName());
+                    }
+                }
+                // 时间别名兜底：月份/日期/时间等统一落到模型默认时间维度
+                boolean timeAlias = ref.contains("月") || ref.contains("日期") || ref.contains("时间")
+                        || ref.contains("日") || ref.contains("季度") || ref.contains("年");
+                if (timeAlias && model.getDefaultTimeDim() != null) {
+                    return new DimRef(modelKey, model.getDefaultTimeDim());
+                }
+            }
             throw new BizException(404, "维度不存在: " + ref + "（若属于其它模型请用 模型名.维度名 引用）");
         }
         throw new BizException("维度 " + ref + " 存在于多个模型（" + String.join("、", hits) + "），请用 模型名.维度名 指定");
@@ -703,9 +1038,7 @@ public class MetricQueryEngine {
     }
 
     private boolean dimensionExists(SemanticModelEntity model, String dim) {
-        return dimensionMapper.selectCount(new LambdaQueryWrapper<SmDimensionEntity>()
-                .eq(SmDimensionEntity::getModelId, model.getId())
-                .eq(SmDimensionEntity::getName, dim)) > 0;
+        return findDimension(model, dim) != null;
     }
 
     private void requireDimension(SemanticModelEntity model, String dim) {
@@ -730,16 +1063,84 @@ public class MetricQueryEngine {
         }
     }
 
+    private void beginContext(Long datasourceId) {
+        BuildContext ctx = new BuildContext();
+        ctx.datasourceId = datasourceId;
+        List<SemanticModelEntity> models = modelMapper.selectList(new LambdaQueryWrapper<SemanticModelEntity>()
+                .eq(SemanticModelEntity::getDatasourceId, datasourceId));
+        for (SemanticModelEntity model : models) {
+            ctx.modelById.put(model.getId(), model);
+            ctx.modelByName.put(model.getName(), model);
+        }
+        List<Long> modelIds = models.stream().map(SemanticModelEntity::getId).toList();
+        if (!modelIds.isEmpty()) {
+            for (SmDimensionEntity dim : dimensionMapper.selectList(new LambdaQueryWrapper<SmDimensionEntity>()
+                    .in(SmDimensionEntity::getModelId, modelIds))) {
+                ctx.dimensionsByModel.computeIfAbsent(dim.getModelId(), k -> new ArrayList<>()).add(dim);
+            }
+            for (SmMeasureEntity measure : measureMapper.selectList(new LambdaQueryWrapper<SmMeasureEntity>()
+                    .in(SmMeasureEntity::getModelId, modelIds))) {
+                ctx.measuresByModel.computeIfAbsent(measure.getModelId(), k -> new ArrayList<>()).add(measure);
+            }
+        }
+        ctx.joins = joinMapper.selectList(null);
+        DataSourceEntity ds = dataSourceMapper.selectById(datasourceId);
+        ctx.dbType = ds == null ? null : ds.getDbType();
+        buildContext.set(ctx);
+    }
+
+    private BuildContext ctx() {
+        return buildContext.get();
+    }
+
+    private List<SmDimensionEntity> dimensionsOf(SemanticModelEntity model) {
+        BuildContext ctx = ctx();
+        if (ctx == null) {
+            return dimensionMapper.selectList(new LambdaQueryWrapper<SmDimensionEntity>()
+                    .eq(SmDimensionEntity::getModelId, model.getId()));
+        }
+        return ctx.dimensionsByModel.computeIfAbsent(model.getId(), id ->
+                dimensionMapper.selectList(new LambdaQueryWrapper<SmDimensionEntity>()
+                        .eq(SmDimensionEntity::getModelId, id)));
+    }
+
+    private List<SmMeasureEntity> measuresOf(SemanticModelEntity model) {
+        BuildContext ctx = ctx();
+        if (ctx == null) {
+            return measureMapper.selectList(new LambdaQueryWrapper<SmMeasureEntity>()
+                    .eq(SmMeasureEntity::getModelId, model.getId()));
+        }
+        return ctx.measuresByModel.computeIfAbsent(model.getId(), id ->
+                measureMapper.selectList(new LambdaQueryWrapper<SmMeasureEntity>()
+                        .eq(SmMeasureEntity::getModelId, id)));
+    }
+
+    private SmDimensionEntity findDimension(SemanticModelEntity model, String dimName) {
+        for (SmDimensionEntity dim : dimensionsOf(model)) {
+            if (dim.getName() != null && dim.getName().equalsIgnoreCase(dimName)) {
+                return dim;
+            }
+        }
+        return null;
+    }
     private JoinGraph loadGraph(Long datasourceId) {
         Map<Long, SemanticModelEntity> byId = new HashMap<>();
         Map<String, SemanticModelEntity> byName = new HashMap<>();
-        modelMapper.selectList(new LambdaQueryWrapper<SemanticModelEntity>()
-                .eq(SemanticModelEntity::getDatasourceId, datasourceId)).forEach(m -> {
-            byId.put(m.getId(), m);
-            byName.put(m.getName(), m);
-        });
+        BuildContext held = ctx();
+        if (held != null && datasourceId.equals(held.datasourceId)) {
+            byId.putAll(held.modelById);
+            byName.putAll(held.modelByName);
+        } else {
+            modelMapper.selectList(new LambdaQueryWrapper<SemanticModelEntity>()
+                    .eq(SemanticModelEntity::getDatasourceId, datasourceId)).forEach(m -> {
+                byId.put(m.getId(), m);
+                byName.put(m.getName(), m);
+            });
+        }
         Map<Long, List<SmJoinEntity>> adjacency = new HashMap<>();
-        joinMapper.selectList(null).forEach(j -> {
+        List<SmJoinEntity> joins = held != null && datasourceId.equals(held.datasourceId)
+                ? held.joins : joinMapper.selectList(null);
+        joins.forEach(j -> {
             if (!byId.containsKey(j.getLeftModelId()) || !byId.containsKey(j.getRightModelId())) {
                 return;
             }
@@ -971,12 +1372,27 @@ public class MetricQueryEngine {
         };
     }
 
-    private LocalDate[] shift(LocalDate start, LocalDate end, String comparison) {
-        return switch (comparison) {
-            case "YOY" -> new LocalDate[]{start.minusYears(1), end.minusYears(1)};
-            case "MOM" -> new LocalDate[]{start.minusMonths(1), end.minusMonths(1)};
-            default -> new LocalDate[]{start.minusDays(1), end.minusDays(1)};
+    private LocalDate[] shift(LocalDate start, LocalDate end, String comparison, boolean alignSamePeriod) {
+        LocalDate prevStart = switch (comparison) {
+            case "YOY" -> start.minusYears(1);
+            case "MOM" -> start.minusMonths(1);
+            default -> start.minusDays(1);
         };
+        if (!alignSamePeriod) {
+            return switch (comparison) {
+                case "YOY" -> new LocalDate[]{start.minusYears(1), end.minusYears(1)};
+                case "MOM" -> new LocalDate[]{start.minusMonths(1), end.minusMonths(1)};
+                default -> new LocalDate[]{start.minusDays(1), end.minusDays(1)};
+            };
+        }
+        long days = ChronoUnit.DAYS.between(start, end);
+        LocalDate prevEnd = prevStart.plusDays(days);
+        LocalDate cap = switch (comparison) {
+            case "YOY" -> prevStart.plusYears(1).minusDays(1);
+            case "MOM" -> YearMonth.from(prevStart).atEndOfMonth();
+            default -> prevStart;
+        };
+        return new LocalDate[]{prevStart, prevEnd.isAfter(cap) ? cap : prevEnd};
     }
 
     private String normalizeComparison(String comparison) {
@@ -997,6 +1413,10 @@ public class MetricQueryEngine {
     // ==================== 依赖查询 ====================
 
     private SemanticModelEntity requireModel(Long id) {
+        BuildContext held = ctx();
+        if (held != null && held.modelById.containsKey(id)) {
+            return held.modelById.get(id);
+        }
         SemanticModelEntity model = modelMapper.selectById(id);
         if (model == null) {
             throw new BizException(404, "模型不存在: id=" + id);
@@ -1005,6 +1425,10 @@ public class MetricQueryEngine {
     }
 
     private SemanticModelEntity requireModelByName(String name) {
+        BuildContext held = ctx();
+        if (held != null && held.modelByName.containsKey(name)) {
+            return held.modelByName.get(name);
+        }
         SemanticModelEntity model = modelMapper.selectOne(new LambdaQueryWrapper<SemanticModelEntity>()
                 .eq(SemanticModelEntity::getName, name).last("LIMIT 1"));
         if (model == null) {
@@ -1018,13 +1442,12 @@ public class MetricQueryEngine {
             throw new BizException("度量名不能为空");
         }
         SemanticModelEntity model = requireModelByName(modelKey);
-        SmMeasureEntity measure = measureMapper.selectOne(new LambdaQueryWrapper<SmMeasureEntity>()
-                .eq(SmMeasureEntity::getModelId, model.getId())
-                .eq(SmMeasureEntity::getName, measureName).last("LIMIT 1"));
-        if (measure == null) {
-            throw new BizException(404, "度量不存在: " + modelKey + "." + measureName);
+        for (SmMeasureEntity measure : measuresOf(model)) {
+            if (measureName.equals(measure.getName())) {
+                return measure;
+            }
         }
-        return measure;
+        throw new BizException(404, "度量不存在: " + modelKey + "." + measureName);
     }
 
     private String quoteCharFor(Long datasourceId) {
@@ -1095,7 +1518,7 @@ public class MetricQueryEngine {
                 }
                 tokens.add(new Token("IDENT", expression.substring(i, j)));
                 i = j;
-            } else if ("+-*/()".indexOf(c) >= 0) {
+            } else if ("+-*/(),".indexOf(c) >= 0) {
                 tokens.add(new Token("OP", String.valueOf(c)));
                 i++;
             } else {
@@ -1153,6 +1576,30 @@ public class MetricQueryEngine {
                 return new Expr.Num(t.value());
             }
             if ("IDENT".equals(t.type())) {
+                if (pos < tokens.size() && "(".equals(tokens.get(pos).value())) {
+                    pos++;
+                    String fn = t.value().toUpperCase();
+                    if (!Set.of("ROUND", "ABS", "GREATEST", "LEAST", "COALESCE").contains(fn)) {
+                        throw new BizException("表达式函数不支持: " + t.value());
+                    }
+                    List<Expr> args = new ArrayList<>();
+                    if (pos < tokens.size() && !")".equals(tokens.get(pos).value())) {
+                        args.add(expr());
+                        while (pos < tokens.size() && ",".equals(tokens.get(pos).value())) {
+                            pos++;
+                            args.add(expr());
+                        }
+                    }
+                    expect(")");
+                    if (("ROUND".equals(fn) || "ABS".equals(fn) || "COALESCE".equals(fn))
+                            && (args.isEmpty() || args.size() > 2)) {
+                        throw new BizException(fn + " 参数数量不合法");
+                    }
+                    if (("GREATEST".equals(fn) || "LEAST".equals(fn)) && args.size() < 2) {
+                        throw new BizException(fn + " 至少需要两个参数");
+                    }
+                    return new Expr.Func(fn, args);
+                }
                 return refResolver.apply(t.value());
             }
             if ("(".equals(t.value())) {

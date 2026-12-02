@@ -44,6 +44,7 @@ public class DataSourceController {
     private final MetadataSyncService metadataSyncService;
     private final ExcelImportService excelImportService;
     private final PermissionService permissionService;
+    private final org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
 
     @Data
     public static class DsReq {
@@ -150,6 +151,21 @@ public class DataSourceController {
     @Transactional
     @PreAuthorize("@authz.hasPermission('data:datasource')")
     public R<Void> delete(@PathVariable Long id) {
+        Integer modelRefs = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM semantic_model WHERE datasource_id = ? AND deleted = 0", Integer.class, id);
+        Integer metricRefs = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM metric m JOIN semantic_model sm ON sm.id = m.model_id "
+                        + "WHERE sm.datasource_id = ? AND m.enabled = 1", Integer.class, id);
+        if ((modelRefs != null && modelRefs > 0) || (metricRefs != null && metricRefs > 0)) {
+            // 有语义模型/启用指标引用时只停用，避免历史查询、分享与审计链断裂
+            com.iqp.datasource.entity.DataSourceEntity ds = dataSourceMapper.selectById(id);
+            if (ds != null) {
+                ds.setStatus(0);
+                dataSourceMapper.updateById(ds);
+            }
+            poolManager.close(id);
+            return R.ok();
+        }
         dataSourceMapper.deleteById(id);
         poolManager.close(id);
         return R.ok();

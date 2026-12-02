@@ -83,7 +83,12 @@ public class Nl2SqlService {
         // 术语同义词扩展召回 query（"GMV"→同时召回"成交额"相关表）
         TerminologyService.Context termCtx = terminologyService.context(datasourceId, question);
         String recallQuestion = termCtx.expandedQuestion();
-        float[] questionVector = llmClient.embedding(recallQuestion);
+        float[] questionVector = null;
+        try {
+            questionVector = llmClient.embedding(recallQuestion);
+        } catch (Exception e) {
+            log.warn("Embedding 不可用，NL2SQL 降级为纯关键词召回: {}", e.getMessage());
+        }
         List<TableMetaEntity> tables = retrieveTables(datasourceId, recallQuestion, questionVector);
         if (tables.isEmpty()) {
             throw new BizException("未召回到相关表，请检查表配置或问题相关性");
@@ -158,7 +163,7 @@ public class Nl2SqlService {
     private List<TableMetaEntity> retrieveTables(Long datasourceId, String recallQuestion, float[] questionVector) {
         int topK = properties.getRetrieval().getTableTopK();
         // 1. 语义检索（pgvector 余弦相似度）
-        List<Long> vectorIds = vectorSearchTables(datasourceId, questionVector, topK);
+        List<Long> vectorIds = questionVector == null ? List.of() : vectorSearchTables(datasourceId, questionVector, topK);
         // 2. 精确检索（ILIKE 关键词匹配 business_name/description/topic/tags/table_name）
         List<Long> keywordIds = keywordSearchTables(datasourceId, recallQuestion, topK);
         // 3. RRF 融合
@@ -303,7 +308,7 @@ public class Nl2SqlService {
         }
 
         // 向量路：FEWSHOT embedding 相似度 ≥ 阈值补足
-        if (merged.size() < topk) {
+        if (merged.size() < topk && questionVector != null) {
             double threshold = appConfigService.getDouble("nl2sql.fewshot.similarity-threshold", 0.75);
             String vectorStr = PgVectorLiteral.of(questionVector);
             List<java.util.Map<String, Object>> hits = platformJdbcTemplate.queryForList(

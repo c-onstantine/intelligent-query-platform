@@ -33,15 +33,26 @@ public class LlmInvoker {
         }
     }
 
+    private static String sanitize(String prompt) {
+        if (prompt == null) {
+            return null;
+        }
+        String masked = prompt
+                .replaceAll("(?i)(api[_-]?key|password|passwd|secret|token)\\s*[:=]\\s*[^\\s,;\\\"']+",
+                        "$1=***")
+                .replaceAll("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "***@***");
+        return masked.length() <= 8192 ? masked : masked.substring(0, 8192) + "\n...[truncated]";
+    }
+
     private void record(TraceContext ctx, String step, String systemPrompt, String userPrompt,
                         LlmClient.ChatResult result, long elapsedMs, String error) {
         try {
             if (error == null) {
                 llmCallLogService.success(ctx.getTraceId(), ctx.getMessageId(), ctx.getConversationId(),
-                        ctx.getUserId(), step, systemPrompt, userPrompt, result, elapsedMs);
+                        ctx.getUserId(), step, sanitize(systemPrompt), sanitize(userPrompt), result, elapsedMs);
             } else {
                 llmCallLogService.failure(ctx.getTraceId(), ctx.getMessageId(), ctx.getConversationId(),
-                        ctx.getUserId(), step, systemPrompt, userPrompt, elapsedMs, error);
+                        ctx.getUserId(), step, sanitize(systemPrompt), sanitize(userPrompt), elapsedMs, error);
             }
         } catch (Exception e) {
             log.warn("埋点失败（不阻断主链路）: step={}, error={}", step, e.getMessage());

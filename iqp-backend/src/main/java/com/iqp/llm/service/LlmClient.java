@@ -108,7 +108,7 @@ public class LlmClient {
         while (retry <= cfg.getMaxRetry()) {
             try {
                 String raw = client.post()
-                        .uri("/chat/completions")
+                        .uri(cfg.getBaseUrl().replaceAll("/+$", "") + "/chat/completions")
                         .body(body)
                         .retrieve()
                         .body(String.class);
@@ -118,6 +118,14 @@ public class LlmClient {
                 result.setInputTokens(root.path("usage").path("prompt_tokens").asInt());
                 result.setOutputTokens(root.path("usage").path("completion_tokens").asInt());
                 return result;
+            } catch (org.springframework.web.client.RestClientResponseException e) {
+                if (e.getStatusCode().is4xxClientError()) {
+                    throw new IllegalStateException("LLM 请求被拒绝(" + e.getStatusCode().value()
+                            + ")，不重试: " + e.getResponseBodyAsString(), e);
+                }
+                last = e;
+                retry++;
+                log.warn("LLM 调用失败, 重试 {}/{}: {}", retry, cfg.getMaxRetry(), e.getMessage());
             } catch (RuntimeException e) {
                 last = e;
                 retry++;
@@ -142,7 +150,7 @@ public class LlmClient {
         body.put("input", text);
         try {
             String raw = buildClient(cfg).post()
-                    .uri("/embeddings")
+                    .uri(cfg.getBaseUrl().replaceAll("/+$", "") + "/embeddings")
                     .body(body)
                     .retrieve()
                     .body(String.class);
