@@ -58,7 +58,7 @@
 | 认证 | login / me，JWT + BCrypt + 自动建 admin |
 | 数据源管理 | CRUD + AES-GCM 加密密码 + 连接测试 + 手动全量元数据采集（PG/MySQL）+ HikariCP 动态池 |
 | 语义层-表 | 表/字段 CRUD、字段角色/枚举字典/时间格式编辑、chatEnabled 开/关自动写/删 TABLE 向量 |
-| 语义层-指标 | 三层（原子/派生/复合）创建 + 列表 + SQL 预览，创建即写 METRIC 向量 |
+| 语义层-指标 | 统一指标（SIMPLE / RATIO / DERIVED，RATIO 引用指标 + 两侧口径筛选）创建 + 列表 + SQL 预览，创建即写 METRIC 向量 |
 | 问数主链路 | 指标向量召回 → LLM-1 → 双通道路由（SEMANTIC / NL2SQL）→ 安全执行 → LLM-2 |
 | NL2SQL | 两阶段 pgvector 表/字段召回 → LLM 生成 → JSqlParser 4.9 AST 白名单校验 → 自修复重试 |
 | SQL 安全网关 | 单条 SELECT 白名单、禁止写/DDL/危险函数、注释剥离、规范化输出 |

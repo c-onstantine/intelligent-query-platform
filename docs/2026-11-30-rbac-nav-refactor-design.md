@@ -157,7 +157,7 @@ ON CONFLICT (role_code) DO NOTHING;
 
 ### 3.3 权限判断机制
 
-新建 `AuthorizationService`（`@Component("authz")`，包 `com.iqp.security`）：
+新建 `AuthorizationService`（`@Component("authz")`，包 `com.iqp.security.service`）：
 
 ```java
 @PreAuthorize("@authz.hasPermission('data:datasource')")
@@ -362,3 +362,5 @@ OR ds.workspace_id IN (SELECT workspace_id FROM workspace_member WHERE user_id =
 | 前端各页面存在写死 `/admin` 的跳转（如问数页管理入口） | 全局 grep `/admin` 排查替换 |
 | V10 搬迁数据在重复执行场景出问题 | Flyway 单次执行保证；UNIQUE 约束兜底 |
 | AdminInitRunner 与预置角色初始化竞态 | V10 幂等插入（ON CONFLICT DO NOTHING）；Runner 行为保持不变 |
+
+> AI生成

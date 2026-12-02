@@ -3,6 +3,8 @@
 日期：2026-11-23
 范围：指标管理页（MetricTab）原子指标表单 + 语义层 SQL 生成
 
+> ⚠️ 本文为历史设计：原子指标表单随后被统一指标模型（SIMPLE / RATIO / DERIVED）取代，现行表单与语义见 [统一指标重构设计](2026-11-23-metric-module-semantic-layer-redesign.md) 与 [指标配置教程](2026-12-01-metric-config-guide.md)。其中 NONE 聚合与列名下拉等改进已并入现行实现。
+
 ## 背景
 
 用户在指标管理页创建原子指标时遇到 4 个体验问题：
@@ -46,3 +48,5 @@
 
 - 后端：`mvn compile`；NONE 指标经"预览SQL"接口验证生成 SQL 正确；NONE+粒度组合在派生指标创建时报错
 - 前端：`npm run build`；手工验证下拉搜索、级联、多选维度
+
+> AI生成

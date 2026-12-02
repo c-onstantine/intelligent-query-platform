@@ -1,5 +1,7 @@
 # RBAC 菜单权限 + 导航重构 实施计划
 
+> **包结构调整说明（2026-12-02）**：后端已完成分层重构，各模块统一为 `controller / service / mapper / entity`（非分层类在 `support`，安全过滤器在 `filter`，Spring 配置在 `config`）。前端亦已规整为按页面域组织（`views/auth|chat|data|system|ops|share`）与组件分层（`components/base|common|business`）。本文为历史实施计划，文中出现的 `com.iqp.<module>.<Class>` 路径/`package com.iqp.<module>;` 及旧前端 `views/admin/*`、`views/Login.vue` 等均为重构前的旧路径，**实际当前路径请以 `AGENTS.md` 的「代码组织」与源码目录为准**。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 按已确认设计（`docs/2026-11-30-rbac-nav-refactor-design.md`）落地：四入口导航（/chat、/data、/system、/ops）+ 通用 RBAC 菜单权限（sys_menu/sys_role_menu/workspace_member 三新表）+ 用户管理 + 工作空间多对多成员。
@@ -55,13 +57,13 @@
 | `src/stores/menu.js` | 新建：菜单 store |
 | `src/router/index.js` | 重构：四域路由 + 动态守卫 |
 | `src/App.vue` | 顶栏动态渲染 + logout 清菜单 |
-| `src/views/Login.vue` | 登录后清菜单缓存 |
+| `src/views/auth/Login.vue` | 登录后清菜单缓存 |
 | `src/layouts/DomainLayout.vue` | 新建：左侧边栏布局 |
 | `src/styles.css` | +domain 布局样式 |
 | `src/views/data/*.vue` | 7 个 Tab 迁入（原 admin/ 下同名文件） |
 | `src/views/system/*.vue` | 5 个 Tab 迁入 + UserTab/RoleTab 新建 |
 | `src/views/ops/LlmLogTab.vue` | 迁入 |
-| `src/components/FilterTreeEditor.vue` | 从 views/admin/ 迁入 |
+| `src/components/business/FilterTreeEditor.vue` | 从 views/admin/ 迁入 |
 | `src/views/system/WorkspaceTab.vue` | 成员管理对话框重做 |
 | `src/views/admin/Admin.vue` | 删除 |
 
@@ -2376,3 +2378,5 @@ Expected: 构建成功
 ## 已知边界（设计文档第 7 节 YAGNI，不做）
 
 菜单 CRUD 界面、按钮级权限、登录验证码、空间内角色层级、多实例缓存一致性、数据权限体系改动（仅空间过滤条件适配）。
+
+> AI生成

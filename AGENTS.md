@@ -24,7 +24,7 @@
 3. **Flyway 迁移只增不改**：已执行的迁移脚本禁止修改；新变更一律新增 `V{N}__xxx.sql`。
 4. **不主动提交 Git**，除非用户明确要求。
 5. **代码不加多余注释**，自解释为主；中文注释仅在关键算法处。
-6. **禁止硬编码魔法值**：可调参数进 `app_config` 表（见 `common/config/AppConfigService`）。
+6. **禁止硬编码魔法值**：可调参数进 `app_config` 表（见 `common/service/AppConfigService`）。
 
 ## 三、构建与验证命令
 
@@ -41,24 +41,27 @@ npm run build
 ## 四、架构铁律
 
 1. **双通道路由不可破坏**：LLM-1（意图识别+指标匹配+参数抽取，`Prompts.INTENT_SYSTEM`）→ 语义层通道（`MetricQueryEngine.build` 确定性 SQL）→ `BizException` 自动降级 NL2SQL 兜底 → LLM-2（总结+图表推荐）。任何改动必须保持「无命中/校验失败 → 降级」语义。
-2. **查询统一出口**：所有对目标库的查询必须走 `security/SecurityQueryExecutor`（行权限注入 + 列 MASK/DENY + query_log 记录）。
+2. **查询统一出口**：所有对目标库的查询必须走 `security/service/SecurityQueryExecutor`（行权限注入 + 列 MASK/DENY + query_log 记录）。
 3. **LLM 不算数不拼 SQL**：数字计算（预测、聚合校验）由代码完成，LLM 只解读；语义层 SQL 由 `MetricQueryEngine` 模板拼装（LLM 只填白名单槽位）。
 4. **SQL 安全三件套**：标识符白名单（`q()`/`^[_a-zA-Z][_a-zA-Z0-9]*$`）、字面量转义（`escapeLiteral`）、AST 只读校验（`SqlSecurityGate`，仅 NL2SQL 通道）。
 5. **埋点贯穿**：每次 LLM 调用必须经 `LlmCallLogService` 埋点（step/tokens/耗时/错误），消息级 traceId 贯穿全链路。
 
 ## 五、代码组织
 
-| 包 | 职责 |
-|----|------|
-| `com.iqp.llm` | LlmClient（OpenAI 协议） |
-| `com.iqp.chat` | ChatService（编排）、Prompts、EmbeddingService、Terminology*、RecommendationService、ForecastService、ObservabilityController |
-| `com.iqp.semantic` | MetricQueryEngine、SemanticModel/Metric/Dimension/Measure 实体与 Controller |
-| `com.iqp.nl2sql` | Nl2SqlService、SqlSecurityGate、TargetQueryExecutor、SqlExample* |
-| `com.iqp.security` | PermissionService、PermissionSqlCompiler、SecurityQueryExecutor、PermissionController |
-| `com.iqp.common.config` | AppConfigService、IqpProperties |
+| 模块包 | 职责 | 分层 |
+|----|------|------|
+| `com.iqp.chat` | 会话/消息/澄清、Embedding、术语、推荐、预测、可观测 | controller / service / mapper / entity / support |
+| `com.iqp.semantic` | 表/字段元数据、语义模型（维度/度量/Join）、指标、MetricQueryEngine | controller / service / mapper / entity / support |
+| `com.iqp.nl2sql` | Nl2SqlService、SqlSecurityGate、TargetQueryExecutor、SqlExample* | controller / service / mapper / entity |
+| `com.iqp.datasource` | 数据源、动态连接池、元数据同步 | controller / service / mapper / entity |
+| `com.iqp.feedback` | 反馈、快捷查询、评测案例 | controller / service / mapper / entity |
+| `com.iqp.security` | JWT/RBAC、行/列权限、PermissionSqlCompiler、SecurityQueryExecutor | controller / service / mapper / entity / filter / config / support |
+| `com.iqp.share` / `workspace` / `user` / `mcp` / `llm` | 分享、工作空间、用户、MCP、LLM 客户端 | 按模块分层 |
+| `com.iqp.common` | 通用基座：api/config/db/exception/sql/util + 应用配置 | controller / service / mapper / entity |
 
+- **包结构约定**：后端按业务模块划分包（`com.iqp.<module>`），模块内再按 `controller / service / mapper / entity` 分层；枚举、Prompt、Trace、Helper 等非分层类放 `support`，安全过滤器放 `filter`，Spring 配置放 `config`。新增类请放入对应分层子包，不要在模块根包堆放。
 - 后端分层：Controller（参数校验+R 封装）→ Service（业务）→ Mapper（继承 BaseMapper，@Select 注解式）
-- 前端：`src/api/index.js` 统一 API 封装；`src/views/admin/` 各管理 Tab；`src/views/chat/` 问数页
+- 前端：`src/api/index.js` 统一 API 封装；`src/views/{auth,chat,data,system,ops,share}/` 按页面域组织；`src/components/{base,common,business}/` 组件分层（base 原子 / common 通用 / business 业务）；`src/store/` Pinia
 - Flyway 脚本：`iqp-backend/src/main/resources/db/migration/`，当前已到 V4
 
 ## 六、命名规范
@@ -66,3 +69,24 @@ npm run build
 - 表名 snake_case；Java PascalCase；前端组件 PascalCase.vue
 - API 基础路径 `/api/v1`，资源 kebab-case 复数
 - 统一返回 `com.iqp.common.api.R`；业务异常 `BizException`
+
+## 七、Git 提交规范
+
+采用 Conventional Commits 格式：**`type(scope): subject`**，subject 用中文、不加句号、不超过 50 字。
+
+| type | 用途 |
+|------|------|
+| `feat` | 新功能 |
+| `fix` | 修复缺陷 |
+| `refactor` | 重构（功能不变） |
+| `perf` | 性能优化 |
+| `docs` | 文档变更 |
+| `test` | 测试 |
+| `chore` | 构建/依赖 |
+| `revert` | 回退 |
+
+scope 按模块缩写：`chat`/`metric`/`nl2sql`/`semantic`/`security`/`datasource`/`table`/`frontend`/`db`/`api`。
+
+示例：`fix(security): SSE 异步分发时恢复 SecurityContext 避免 AccessDenied`
+
+> AI生成

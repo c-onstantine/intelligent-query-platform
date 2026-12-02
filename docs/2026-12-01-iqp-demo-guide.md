@@ -171,7 +171,7 @@ UNION ALL SELECT 'suppliers', count(*) FROM suppliers;
 
 ## 5. 配置语义模型：度量与维度
 
-> 语义模型是指标的前置条件。SIMPLE 和 RATIO 指标必须依赖语义模型。
+> 语义模型是指标的前置条件。SIMPLE 指标直接依赖语义模型；RATIO 指标引用已创建的指标（间接依赖语义模型）。
 
 ### 5.1 订单模型（orders 表）
 
@@ -315,7 +315,19 @@ UNION ALL SELECT 'suppliers', count(*) FROM suppliers;
 标签：销售额,GMV,订单,收入
 ```
 
-#### 6.1.2 活跃订单数
+#### 6.1.2 订单总数
+
+```
+类型：单度量 (SIMPLE)
+指标名：total_orders
+业务名称：订单总数
+描述：全部订单数量
+语义模型：订单模型
+度量：order_count
+标签：订单,总量,订单数
+```
+
+#### 6.1.3 已完成订单数
 
 ```
 类型：单度量 (SIMPLE)
@@ -328,7 +340,7 @@ UNION ALL SELECT 'suppliers', count(*) FROM suppliers;
 标签：订单,完成,有效订单
 ```
 
-#### 6.1.3 退款订单数
+#### 6.1.4 退款订单数
 
 ```
 类型：单度量 (SIMPLE)
@@ -341,7 +353,7 @@ UNION ALL SELECT 'suppliers', count(*) FROM suppliers;
 标签：退款,售后,异常订单
 ```
 
-#### 6.1.4 客户总数
+#### 6.1.5 客户总数
 
 ```
 类型：单度量 (SIMPLE)
@@ -353,7 +365,7 @@ UNION ALL SELECT 'suppliers', count(*) FROM suppliers;
 标签：用户,客户,总量
 ```
 
-#### 6.1.5 正常客户数
+#### 6.1.6 正常客户数
 
 ```
 类型：单度量 (SIMPLE)
@@ -366,7 +378,7 @@ UNION ALL SELECT 'suppliers', count(*) FROM suppliers;
 标签：用户,客户,活跃
 ```
 
-#### 6.1.6 商品总数
+#### 6.1.7 商品总数
 
 ```
 类型：单度量 (SIMPLE)
@@ -378,7 +390,7 @@ UNION ALL SELECT 'suppliers', count(*) FROM suppliers;
 标签：商品,SKU,总量
 ```
 
-#### 6.1.7 在售商品数
+#### 6.1.8 在售商品数
 
 ```
 类型：单度量 (SIMPLE)
@@ -391,7 +403,7 @@ UNION ALL SELECT 'suppliers', count(*) FROM suppliers;
 标签：商品,在售,可用
 ```
 
-#### 6.1.8 销售总量
+#### 6.1.9 销售总量
 
 ```
 类型：单度量 (SIMPLE)
@@ -407,6 +419,8 @@ UNION ALL SELECT 'suppliers', count(*) FROM suppliers;
 
 ### 6.2 RATIO 指标（比率）
 
+> RATIO 的分子/分母引用已创建的指标（上面 6.1 的 SIMPLE 指标），不再直接选模型度量；分子/分母可各自追加口径筛选器，只作用于自己一侧。
+
 #### 6.2.1 订单完成率
 
 ```
@@ -414,10 +428,8 @@ UNION ALL SELECT 'suppliers', count(*) FROM suppliers;
 指标名：order_completion_rate
 业务名称：订单完成率
 描述：已完成订单占总订单的百分比
-语义模型：订单模型
-分子度量：completed_orders（COUNT，口径筛选 status=4）
-分母度量：order_count（COUNT，无筛选）
-口径筛选器：status = 4
+分子指标：completed_orders（已完成订单数，自带口径 status=4）
+分母指标：total_orders（订单总数，无筛选）
 标签：完成率,订单,转化率
 ```
 
@@ -428,10 +440,8 @@ UNION ALL SELECT 'suppliers', count(*) FROM suppliers;
 指标名：refund_rate
 业务名称：退款率
 描述：已退款订单占总订单的百分比
-语义模型：订单模型
-分子度量：refunded_orders（COUNT，口径筛选 status=7）
-分母度量：order_count（COUNT，无筛选）
-口径筛选器：status = 7
+分子指标：refunded_orders（退款订单数，自带口径 status=7）
+分母指标：total_orders（订单总数，无筛选）
 标签：退款率,售后,异常率
 ```
 
@@ -442,10 +452,8 @@ UNION ALL SELECT 'suppliers', count(*) FROM suppliers;
 指标名：customer_active_rate
 业务名称：客户活跃率
 描述：账户正常的客户占总客户的百分比
-语义模型：客户模型
-分子度量：active_customers（COUNT，口径筛选 status=1）
-分母度量：total_customers（COUNT，无筛选）
-口径筛选器：status = 1
+分子指标：active_customers（正常客户数，自带口径 status=1）
+分母指标：total_customers（客户总数，无筛选）
 标签：活跃率,客户,健康度
 ```
 
@@ -456,10 +464,8 @@ UNION ALL SELECT 'suppliers', count(*) FROM suppliers;
 指标名：product_on_sale_rate
 业务名称：在售率
 描述：在售商品占总商品的百分比
-语义模型：商品模型
-分子度量：on_sale_products（COUNT，口径筛选 status=1）
-分母度量：total_products（COUNT，无筛选）
-口径筛选器：status = 1
+分子指标：on_sale_products（在售商品数，自带口径 status=1）
+分母指标：total_products（商品总数，无筛选）
 标签：在售率,商品,可用率
 ```
 

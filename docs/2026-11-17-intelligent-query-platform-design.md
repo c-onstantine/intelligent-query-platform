@@ -4,6 +4,8 @@
 - 版本：V1.0（设计稿）
 - 状态：已评审通过
 
+> ⚠️ 本文为初始设计稿，其中「三层指标体系（原子/派生/复合）」部分已被 2026-11-23 重构方案取代并落地：现行指标模型为统一指标（SIMPLE / RATIO / DERIVED），详见 [2026-11-23 重构设计](2026-11-23-metric-module-semantic-layer-redesign.md) 与 [指标配置教程](2026-12-01-metric-config-guide.md)。
+
 ## 1. 概述
 
 ### 1.1 背景与目标
@@ -429,21 +431,22 @@ intelligent-query-platform/
 │   ├── pom.xml
 │   └── src/main/java/com/iqp/
 │       ├── IqpApplication.java
-│       ├── datasource/                  # 数据源管理：CRUD、动态连接池、元数据采集
-│       ├── semantic/                    # 语义层：表/字段/枚举/关联 + 三层指标 + 确定性 SQL 生成
-│       ├── nl2sql/                      # LLM 通道：两阶段召回、prompt 组装、SQL 生成、自修复
-│       ├── chat/                        # 对话：会话、消息、澄清交互、SSE 流式
-│       ├── visualize/                   # 图表推荐
-│       ├── feedback/                    # 反馈、评测集、回归评测
-│       ├── security/                    # 认证授权 + SQL 安全网关 + 行列级权限
-│       ├── stats/                       # 运营看板
-│       └── common/                      # 通用：异常、工具、配置
+│       ├── chat/                        # 对话/消息/澄清/Embedding/术语/推荐/预测（controller/service/mapper/entity/support）
+│       ├── semantic/                    # 语义层：表/字段/模型/指标 + 确定性 SQL（controller/service/mapper/entity/support）
+│       ├── nl2sql/                      # LLM 通道：召回/SQL 生成/自修复（controller/service/mapper/entity）
+│       ├── datasource/                  # 数据源、动态连接池、元数据采集（controller/service/mapper/entity）
+│       ├── feedback/                    # 反馈、快捷查询、评测（controller/service/mapper/entity）
+│       ├── security/                    # 认证授权 + SQL 安全网关 + 行/列权限（controller/service/mapper/entity/filter/config/support）
+│       ├── share / workspace / user / mcp / llm/  # 分享、工作空间、用户、MCP、LLM 客户端
+│       └── common/                      # 通用：api/config/db/exception/sql/util + 应用配置
 │   └── src/main/resources/
 │       ├── application.yml
 │       ├── db/migration/                # Flyway DDL
 │       └── prompts/                     # LLM prompt 模板（外部化管理）
 ├── iqp-frontend/                        # Vue 3 前端
-│   └── src/views/{chat,datasources,tables,metrics,evaluations,system}/
+│   └── src/
+│       ├── api/ components/{base,common,business}/ composables/ layouts/ router/ store/ utils/
+│       └── views/{auth,chat,data,system,ops,share}/
 ├── docker-compose.yml
 ├── docs/
 │   └── 2026-11-17-intelligent-query-platform-design.md   # 本文档
@@ -468,3 +471,5 @@ intelligent-query-platform/
 | 相对时间解析错误（"上个月"歧义） | 引擎确定性解析 + 澄清确认；答案中明示时间范围假设 |
 | 目标库慢查询拖垮业务库 | 只读账号 + 超时 kill + 行数上限 + 并发限流 |
 | 指标口径配置错误污染语义层 | 指标创建强制校验 + SQL 预览试跑 + 灰度启用开关 |
+
+> AI生成

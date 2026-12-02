@@ -26,7 +26,7 @@
 
 | 价值 | 说明 |
 |------|------|
-| 📏 **口径统一** | 三层指标体系（语义层）保证核心业务指标在任何问法下口径一致 |
+| 📏 **口径统一** | 统一指标体系（SIMPLE / RATIO / DERIVED，dbt 语义）保证核心业务指标在任何问法下口径一致 |
 | 🌊 **长尾覆盖** | 未建模数据通过自由 NL2SQL 通道兜底，平台冷启动即可用 |
 | 🔄 **持续进化** | 澄清式交互 + 反馈闭环 + 评测集，准确率随使用持续提升 |
 
@@ -34,7 +34,7 @@
 
 - 🔌 **数据源管理** — PostgreSQL / MySQL 数据源 CRUD、密码 AES-GCM 加密存储、连通性测试（保存前 / 已保存均支持）、HikariCP 动态连接池、手动全量元数据采集
 - 🗂️ **表结构配置** — 表/字段业务语义补全、维度度量标记、枚举字典、`chatEnabled` 开关自动写入/删除 TABLE 向量
-- 📊 **三层指标建模** — 原子指标 → 派生指标 → 复合指标；创建即向量化入库；SQL 预览
+- 📊 **统一指标建模** — 单度量 / 比率 / 表达式三类指标（比率分子分母引用指标、口径筛选拆分两侧）；创建即向量化入库；SQL 预览
 - 💬 **智能问数主链路** — LLM-1 问句改写 + 意图识别 → **语义层 / 自由 NL2SQL 双通道路由** → SQL 安全执行 → LLM-2 答案总结；澄清式交互（基础版）；多轮会话管理
 - 🔍 **NL2SQL 引擎** — pgvector 两阶段召回（表级 → 字段级）→ LLM 生成 SQL → JSqlParser AST 白名单校验 → 失败自修复重试
 - 🛡️ **SQL 安全网关** — 单条 SELECT 白名单、禁止写操作/DDL/危险函数、注释剥离、执行超时与行数上限
@@ -56,7 +56,7 @@
 │  问句改写/指代消解 │ 意图识别与路由 │ 澄清问题生成 │ 答案总结      │
 ├───────────────────────────────────────────────────────────────┤
 │  语义层引擎（确定性，无 LLM）                                     │
-│  指标匹配 → 指标口径解析 → SQL 确定性生成（同环比/占比/复合指标）  │
+│  指标匹配 → 指标口径解析 → SQL 确定性生成（同环比/占比/表达式组合）  │
 ├───────────────────────────────────────────────────────────────┤
 │  NL2SQL 引擎（LLM 通道）                                        │
 │  两阶段向量召回(pgvector) → Schema 组装 → SQL 生成 → 自修复重试  │
@@ -168,10 +168,10 @@ GET    /api/v1/tables/{id}                       # 表详情（含字段）
 PUT    /api/v1/tables/{id}                       # 更新表元数据
 PUT    /api/v1/tables/{id}/columns               # 批量更新字段（业务名/角色/枚举）
 
-# 指标建模（三层统一资源）
-POST /api/v1/metrics?level=atomic|derived|composite   # 创建
-GET  /api/v1/metrics?level=&datasourceId=             # 列表
-POST /api/v1/metrics/{id}/preview?level=              # SQL 预览
+# 指标建模（统一指标：SIMPLE / RATIO / DERIVED）
+POST /api/v1/metrics                        # 创建（body.metricType: SIMPLE|RATIO|DERIVED）
+GET  /api/v1/metrics?metricType=&keyword=   # 列表
+POST /api/v1/metrics/{id}/preview           # SQL 预览
 
 # 智能问数
 POST   /api/v1/chat/conversations                          # 创建会话
@@ -202,13 +202,22 @@ intelligent-query-platform/
 │   ├── .env                              # 环境变量（gitignore，应用启动自动加载）
 │   ├── src/main/java/com/iqp/
 │   │   ├── IqpApplication.java
+│   │   ├── chat/                         # 会话、消息、澄清、Embedding、术语、推荐、预测、可观测
+│   │   │   └── controller / service / mapper / entity / support
+│   │   ├── semantic/                     # 语义层：表/字段 + 语义模型 + 指标 + 确定性 SQL 生成
+│   │   │   └── controller / service / mapper / entity / support
+│   │   ├── nl2sql/                       # LLM 通道：两阶段召回、SQL 生成、自修复、安全闸
+│   │   │   └── controller / service / mapper / entity
 │   │   ├── datasource/                   # 数据源管理、动态连接池、元数据采集
-│   │   ├── semantic/                     # 语义层：表/字段 + 三层指标 + SQL 确定性生成
-│   │   ├── nl2sql/                       # LLM 通道：两阶段召回、SQL 生成、自修复
-│   │   ├── chat/                         # 会话、消息、澄清交互、Embedding 服务
+│   │   │   └── controller / service / mapper / entity
 │   │   ├── feedback/                     # 反馈、快捷查询、评测案例
-│   │   ├── security/                     # JWT 认证 + SQL 安全网关
-│   │   └── common/                       # 通用：异常、加密、工具
+│   │   │   └── controller / service / mapper / entity
+│   │   ├── security/                     # JWT 认证 + RBAC + 行/列权限 + SQL 安全网关
+│   │   │   └── controller / service / mapper / entity / filter / config / support
+│   │   ├── share / workspace / user / mcp / llm/  # 分享、工作空间、用户、MCP、LLM 客户端
+│   │   │   └── controller / service / mapper / entity（按模块实际分层）
+│   │   └── common/                       # 通用：api / config / db / exception / sql / util
+│   │       └── controller / service / mapper / entity（应用配置相关）
 │   ├── src/main/resources/
 │   │   ├── application.yml
 │   │   └── db/migration/V1__init.sql     # Flyway DDL（含 pgvector 扩展）
@@ -216,10 +225,25 @@ intelligent-query-platform/
 ├── iqp-frontend/                         # Vue 3 前端
 │   ├── public/                           # logo.png / favicon-32.png / apple-touch-icon.png
 │   └── src/
-│       ├── views/                        # Login / Chat / Admin（数据源、表、指标、评测 4 Tab）
-│       ├── components/ChartView.vue      # ECharts 图表渲染
-│       ├── api/                          # axios 封装
-│       ├── store/                        # Pinia
+│       ├── api/                          # axios 封装（http.js / index.js）
+│       ├── components/
+│       │   ├── base/                     # 基础 UI 原子组件（按钮/输入/表格/分页/选择…）
+│       │   ├── common/                   # 通用组件（卡片/代码块/弹窗）
+│       │   └── business/                 # 业务组件（图表/结果表/数据源选择/权限树）
+│       ├── composables/                  # 组合式函数（useDataSources / useUsersAndRoles）
+│       ├── layouts/                      # 领域布局（DomainLayout）
+│       ├── router/                       # 路由配置
+│       ├── store/                        # Pinia（user / menu）
+│       ├── utils/                        # 工具（图表配置/确认框/标签）
+│       ├── views/
+│       │   ├── auth/                     # 登录
+│       │   ├── chat/                     # 智能问数
+│       │   ├── data/                     # 数据管理（数据源/表/模型/指标/术语/SQL示例/评测）
+│       │   ├── system/                   # 系统管理（用户/角色/工作空间/权限/MCP/配置）
+│       │   ├── ops/                      # 运维（看板 / LLM 日志）
+│       │   └── share/                    # 分享页
+│       ├── App.vue
+│       ├── main.js
 │       └── styles.css                    # 全局设计令牌 + Element Plus 主题
 ├── docs/
 │   ├── 2026-11-17-intelligent-query-platform-design.md    # 详细设计
@@ -228,12 +252,14 @@ intelligent-query-platform/
 └── README.md
 ```
 
+> 后端按**业务模块**划分包，模块内统一 `controller / service / mapper / entity` 分层；枚举、Prompt、Trace、Helper 等非分层类放 `support`，安全过滤器与 Spring 配置分别放 `filter` / `config`。
+
 ## 🗺️ Roadmap
 
 **V1 进行中** —— 当前进度详见 [实现进度清单](docs/2026-11-17-iqp-unimplemented-features.md)
 
 - [x] 数据源管理 + 元数据自动采集
-- [x] 三层指标体系（原子/派生/复合）
+- [x] 统一指标体系（SIMPLE / RATIO / DERIVED，比率对齐 dbt ratio 语义）
 - [x] NL2SQL 双通道 + 澄清式交互（基础版）
 - [x] 智能图表推荐 + 反馈闭环 + 评测案例标注
 - [ ] SSE 流式输出（当前为同步 REST）
@@ -265,3 +291,5 @@ intelligent-query-platform/
 **用自然语言，让数据开口说话** 💬
 
 </div>
+
+> AI生成

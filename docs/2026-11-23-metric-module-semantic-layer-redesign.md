@@ -1,7 +1,7 @@
 # 指标模块重构 — 现代语义层设计
 
 日期：2026-11-23
-状态：已确认（与产品负责人逐项澄清后批准）
+状态：已确认（与产品负责人逐项澄清后批准）；2026-12-02 更新：RATIO 对齐 dbt ratio 语义（分子分母引用指标、口径筛选拆分两侧），见文末更新记录
 范围：指标建模 / 管理 / SQL 生成 / 问数链路适配
 
 ## 1. 背景与问题
@@ -49,22 +49,25 @@ sm_join（模型关联）★激活 table_relation
 metric（统一指标）★取代三层指标
  ├─ name(全局唯一) / label / description / metric_type
  ├─ metric_type: SIMPLE | RATIO | DERIVED
- ├─ SIMPLE → model_id + measure_name
- ├─ RATIO  → model_id + numerator_measure + denominator_measure
+ ├─ SIMPLE → model_id + measure_name + metric_filters（口径筛选）
+ ├─ RATIO  → numerator_measure + denominator_measure（引用指标名，dbt ratio 语义）
+ │         + numerator_filters / denominator_filters（两侧口径筛选）
  ├─ DERIVED → expression（引用其它指标名）+ ref_metric_names
  ├─ owner / tags / enabled / created_at / updated_at
 ```
+
+> 2026-12-02 更新：RATIO 分子分母由「同模型度量」改为「引用指标」，口径筛选由共享一份拆分为分子/分母两侧（新增 numerator_filters / denominator_filters 两列，V13 迁移）；旧版 RATIO 数据（引用度量名 + metric_filters）查询时自动走兼容分支。
 
 ### 指标类型语义
 
 | 类型 | 定义 | 示例 |
 |------|------|------|
-| SIMPLE | 引用一个度量 | 订单金额 = orders.order_amount(SUM) |
-| RATIO | 同模型分子/分母度量 | 退款率 = refund_amount / order_amount |
+| SIMPLE | 引用一个度量（+ 可选口径筛选） | 订单金额 = orders.order_amount(SUM) |
+| RATIO | 分子指标 / 分母指标（引用指标，各自可带口径筛选） | 退款率 = refunded_orders / total_orders |
 | DERIVED | 表达式引用其它指标 | 履约率 = (指标A - 指标B) / 指标A |
 
 设计约束：
-- RATIO 限同模型（分母子查询跨模型时 join 复杂度失控；跨模型比率用 DERIVED 组合两个 SIMPLE 指标）
+- RATIO 分子/分母引用指标（须同一数据源；侧口径筛选仅支持引用 SIMPLE 指标，跨模型/复杂口径比率用 DERIVED 组合）
 - DERIVED 表达式仅指标名 + 四则运算 + 括号；引用指标必须 enabled 且无环（保存时校验 DAG）
 - NONE 聚合的度量可直接查询原样值，但不参与分组聚合
 
@@ -180,3 +183,5 @@ DELETE FROM embedding WHERE ref_type = 'METRIC';
 指标级筛选 JSON：`[{"dim":"status","op":"=","value":"refunded"}]`，op 白名单同查询过滤（=/!=/>=/LIKE/IN…），dim 必须为模型维度，保存时校验 + 查询时二次校验（防直改库）。
 
 涉及文件：V4__metric_semantic_gaps.sql、MetricQueryEngine（Measure.filters + dimColumnExpr + change_value）、MetricController（validateMetricFilters + filterSummary 入向量）、SqlSecurityGate（白名单）、Nl2SqlService（白名单 + few-shot）、FeedbackController（GOLDEN 向量化 + bad case 回填 + 案例删除）、ChatService（空结果诊断）、MetricTab.vue（口径筛选器编辑器）。
+
+> AI生成

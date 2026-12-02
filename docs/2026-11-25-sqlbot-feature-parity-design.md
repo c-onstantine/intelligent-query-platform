@@ -84,17 +84,17 @@ CREATE TABLE IF NOT EXISTS app_config (
 
 ### 1.4 后端设计
 
-- 新增 `common/config/AppConfigEntity.java`、`common/config/AppConfigMapper.java`（复用 MyBatis 现有模式）
-- 新增 `common/config/AppConfigService.java`：
+- 新增 `common/entity/AppConfigEntity.java`、`common/mapper/AppConfigMapper.java`（复用 MyBatis 现有模式）
+- 新增 `common/service/AppConfigService.java`：
   - `String get(String key, String defaultValue)`（DB 优先，miss 用默认值，进程内缓存 60s）
   - `int getInt(String key, int def)` / `boolean getBool(String key, boolean def)`
-- API（挂 `TableMetaController` 风格，新建 `semantic/SystemConfigController.java`）：
+- API（挂 `TableMetaController` 风格，新建 `common/controller/SystemConfigController.java`）：
   - `GET /api/v1/configs` → 全量配置列表
   - `PUT /api/v1/configs/{key}` body `{ "value": "..." }` → 更新并清缓存
 
 ### 1.5 前端
 
-- `views/admin/ConfigTab.vue`：key-value 表格（key、值、说明、行内编辑），挂 Admin.vue 新 Tab「系统配置」。
+- `views/system/ConfigTab.vue`：key-value 表格（key、值、说明、行内编辑），挂 Admin.vue 新 Tab「系统配置」。
 
 ### 1.6 验收
 
@@ -172,7 +172,7 @@ public String expandQuery(Long datasourceId, String question, List<MatchedTerm> 
 
 ### 2.6 前端
 
-- 新建 `views/admin/TerminologyTab.vue`：顶部数据源筛选（含"全局"），表格列：主术语/同义词/口径说明/作用域/状态 switch/编辑/删除；新建与编辑用 dialog（主术语、同义词 tags 输入、口径说明 textarea、作用域下拉）。
+- 新建 `views/data/TerminologyTab.vue`：顶部数据源筛选（含"全局"），表格列：主术语/同义词/口径说明/作用域/状态 switch/编辑/删除；新建与编辑用 dialog（主术语、同义词 tags 输入、口径说明 textarea、作用域下拉）。
 - Admin.vue 挂 Tab「术语库」。
 - `api/index.js` 增加 terminologies CRUD 封装。
 
@@ -258,7 +258,7 @@ try {
 
 ### 3.4 API
 
-新建 `chat/ObservabilityController.java`：
+新建 `chat/controller/ObservabilityController.java`：
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
@@ -272,7 +272,7 @@ try {
    - 基本信息：意图/路由通道/匹配指标/最终 SQL/行数/耗时
    - LLM 调用时间线：每步卡片（step 名称、状态、tokens、耗时、可展开看 input/output 全文）
    - 查询执行记录：sql/rows/elapsed/status
-2. **Admin「调用日志」Tab**（`views/admin/LlmLogTab.vue`）：双表切换（LLM 调用日志 / 查询日志），筛选条 + 分页表格，行点击弹窗看全文。
+2. **Admin「调用日志」Tab**（`views/ops/LlmLogTab.vue`）：双表切换（LLM 调用日志 / 查询日志），筛选条 + 分页表格，行点击弹窗看全文。
 
 ### 3.6 验收
 
@@ -338,7 +338,7 @@ ALTER TABLE column_permission ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP NOT 
 
 ### 4.4 核心逻辑
 
-#### 4.4.1 规则解析（新增 `security/PermissionService.java`）
+#### 4.4.1 规则解析（新增 `security/service/PermissionService.java`）
 
 ```java
 // 取当前用户在某数据源生效的行权限规则（user 优先：用户有规则则忽略其角色的规则）
@@ -363,7 +363,7 @@ public String compileTree(JsonNode tree)
 public String compileRules(List<RowPermissionEntity> rules)
 ```
 
-#### 4.4.3 SQL 注入器（扩展 `nl2sql/SqlSecurityGate.java` 或新类）
+#### 4.4.3 SQL 注入器（扩展 `nl2sql/service/SqlSecurityGate.java` 或新类）
 
 ```java
 // 用 JSqlParser 把行过滤片段 AND 进最外层 SELECT 的 WHERE（无 WHERE 则新建）
@@ -371,7 +371,7 @@ public String compileRules(List<RowPermissionEntity> rules)
 public String injectRowFilter(String sql, String rowFilterSql)
 ```
 
-#### 4.4.4 统一查询出口（新增 `security/SecurityQueryExecutor.java`）
+#### 4.4.4 统一查询出口（新增 `security/service/SecurityQueryExecutor.java`）
 
 包装 `TargetQueryExecutor`，成为**所有查询的唯一出口**：
 
@@ -415,7 +415,7 @@ public QueryResult execute(Long userId, Long datasourceId, String sql,
 
 ### 4.6 前端
 
-新建 `views/admin/PermissionTab.vue`：
+新建 `views/system/PermissionTab.vue`：
 
 1. 顶部数据源选择；下方两个区块（行权限卡片列表 / 列权限表格）。
 2. **树形条件编辑器**（dialog 内嵌套组件 `FilterTreeEditor.vue`）：
@@ -495,7 +495,7 @@ GOLDEN 评测案例（ref_type=EVAL）**不再注入 NL2SQL prompt**（由本库
 
 ### 5.5 前端
 
-1. 新建 `views/admin/SqlExampleTab.vue`：数据源筛选 + 列表（问题/SQL 摘要/优先级/来源/状态 switch/操作），编辑 dialog（问题、SQL textarea、优先级）。
+1. 新建 `views/data/SqlExampleTab.vue`：数据源筛选 + 列表（问题/SQL 摘要/优先级/来源/状态 switch/操作），编辑 dialog（问题、SQL textarea、优先级）。
 2. EvalTab 的 GOLDEN 行加「转示例」按钮（调 from-evaluation 接口，成功提示）。
 3. Admin.vue 挂 Tab「SQL 示例」。
 
@@ -718,7 +718,7 @@ Key 生成规则：`iqp-` + 32 位随机 hex；**明文仅创建时返回一次*
 
 ### 10.4 前端
 
-新建 `views/admin/McpTab.vue`：API Key 管理（名称/绑定用户/前缀展示/状态/创建——明文仅弹窗展示一次/吊销）+ MCP 接入说明块（endpoint、JSON-RPC 示例、Dify 配置指引）。
+新建 `views/system/McpTab.vue`：API Key 管理（名称/绑定用户/前缀展示/状态/创建——明文仅弹窗展示一次/吊销）+ MCP 接入说明块（endpoint、JSON-RPC 示例、Dify 配置指引）。
 
 ### 10.5 验收
 
@@ -813,3 +813,5 @@ application.yml 新增：`iqp.export-dir`（默认 `./data/images`）。
 - filter_tree 条件引用其他表（子查询形式）
 - g2-ssr 服务端图表渲染（分享场景若前端导出不满足再评估）
 - SQLBot 式 13 库方言 few-shot 模板、Excel 数据源、工作空间多租户
+
+> AI生成
