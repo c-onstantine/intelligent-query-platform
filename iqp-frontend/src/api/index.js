@@ -35,6 +35,9 @@ export const createMetric = (data) => http.post('/metrics', data)
 export const updateMetric = (id, data) => http.put(`/metrics/${id}`, data)
 export const deleteMetric = (id) => http.delete(`/metrics/${id}`)
 export const previewMetric = (id) => http.post(`/metrics/${id}/preview`)
+export const revectorizeMetric = (id) => http.post(`/metrics/${id}/revectorize`)
+export const revectorizeMetricsBatch = (datasourceId) =>
+  http.post('/metrics/revectorize-batch', null, { params: { datasourceId } })
 
 // 语义层统一查询（试运行 / 问数共用）
 export const runSemanticQuery = (data) => http.post('/queries', data)

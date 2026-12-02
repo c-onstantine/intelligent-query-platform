@@ -273,31 +273,119 @@ public class ChatService {
     }
 
     /**
-     * 指标向量召回（METRIC top-10，query 已做术语同义词扩展）。
+     * 指标混合召回（语义向量 + 精确关键词 → RRF 融合）。
+     * query 已做术语同义词扩展。
      * 自动路由模式：跨数据源召回，候选行前置 [数据源名] 标注供 LLM-1 判断归属。
      */
     private List<String> retrieveMetrics(Long datasourceId, String recallQuestion, boolean autoMode) {
+        // 1. 语义检索（pgvector 余弦相似度 top-10）
+        List<Long> vectorIds = vectorSearchMetrics(datasourceId, recallQuestion, autoMode);
+        // 2. 精确检索（ILIKE 关键词匹配 label/name/description/tags top-10）
+        List<Long> keywordIds = keywordSearchMetrics(datasourceId, recallQuestion, autoMode);
+        // 3. RRF 融合
+        List<Long> fusedIds = rrfFuse(vectorIds, keywordIds);
+        if (fusedIds.isEmpty()) {
+            log.info("指标混合召回结果为空: question={}", recallQuestion);
+            return List.of();
+        }
+        log.info("指标混合召回: vector={}, keyword={}, fused={}, question={}",
+                vectorIds.size(), keywordIds.size(), fusedIds.size(), recallQuestion);
+        // 4. 加载指标实体，构造候选字符串
+        return buildMetricCandidates(fusedIds, autoMode);
+    }
+
+    /** 语义检索：pgvector 余弦相似度 top-10 */
+    private List<Long> vectorSearchMetrics(Long datasourceId, String recallQuestion, boolean autoMode) {
         String vector = PgVectorLiteral.of(llmClient.embedding(recallQuestion));
-        String sql = "SELECT ref_id, content FROM embedding WHERE ref_type = ? "
+        String sql = "SELECT ref_id FROM embedding WHERE ref_type = ? "
                 + (autoMode ? "" : "AND datasource_id = ? ")
                 + "ORDER BY embedding <=> ?::vector LIMIT 10";
         List<Map<String, Object>> hits = autoMode
                 ? platformJdbcTemplate.queryForList(sql, EmbedRefType.METRIC.name(), vector)
                 : platformJdbcTemplate.queryForList(sql, EmbedRefType.METRIC.name(), datasourceId, vector);
-        if (hits.isEmpty()) {
+        List<Long> ids = new ArrayList<>();
+        for (Map<String, Object> hit : hits) {
+            ids.add(((Number) hit.get("ref_id")).longValue());
+        }
+        return ids;
+    }
+
+    /** 精确检索：ILIKE 关键词匹配 metric 表的 label/name/description/tags，按命中数排序 top-10 */
+    private List<Long> keywordSearchMetrics(Long datasourceId, String question, boolean autoMode) {
+        List<String> keywords = extractKeywords(question);
+        if (keywords.isEmpty()) {
             return List.of();
         }
-        if (!autoMode) {
-            return hits.stream().map(h -> String.valueOf(h.get("content"))).collect(Collectors.toList());
+        // 构建 ILIKE 条件：对每个关键词在 label/name/description/tags 中做模糊匹配
+        List<String> conditions = new ArrayList<>();
+        for (String kw : keywords) {
+            String escaped = escapeLike(kw);
+            conditions.add("(label ILIKE '%" + escaped + "%' OR name ILIKE '%" + escaped
+                    + "%' OR description ILIKE '%" + escaped + "%' OR tags ILIKE '%" + escaped + "%')");
         }
-        // 自动模式：指标 → 模型 → 数据源名，构造带归属标注的候选行
-        List<Long> metricIds = hits.stream()
-                .map(h -> ((Number) h.get("ref_id")).longValue())
+        LambdaQueryWrapper<MetricEntity> wrapper = new LambdaQueryWrapper<MetricEntity>()
+                .eq(MetricEntity::getEnabled, 1)
+                .apply(String.join(" OR ", conditions));
+        List<MetricEntity> metrics = metricMapper.selectList(wrapper.last("LIMIT 50"));
+        // 手动模式：按数据源过滤（metric → model → datasource 映射）
+        if (!autoMode && datasourceId != null) {
+            Map<Long, Long> modelDatasource = new HashMap<>();
+            List<Long> modelIds = metrics.stream()
+                    .map(MetricEntity::getModelId).filter(java.util.Objects::nonNull)
+                    .distinct().collect(Collectors.toList());
+            if (!modelIds.isEmpty()) {
+                for (SemanticModelEntity model : modelMapper.selectBatchIds(modelIds)) {
+                    modelDatasource.put(model.getId(), model.getDatasourceId());
+                }
+            }
+            metrics = metrics.stream()
+                    .filter(m -> {
+                        if (m.getModelId() == null) return false;
+                        Long dsId = modelDatasource.get(m.getModelId());
+                        return datasourceId.equals(dsId);
+                    })
+                    .collect(Collectors.toList());
+        }
+        // 计算每个指标命中的关键词数，按命中数降序取 top-10
+        List<MetricEntity> scored = new ArrayList<>();
+        for (MetricEntity m : metrics) {
+            int hitCount = countKeywordHits(m, keywords);
+            if (hitCount > 0) {
+                scored.add(m);
+            }
+        }
+        scored.sort((a, b) -> Integer.compare(countKeywordHits(b, keywords), countKeywordHits(a, keywords)));
+        List<Long> ids = new ArrayList<>();
+        for (int i = 0; i < Math.min(10, scored.size()); i++) {
+            ids.add(scored.get(i).getId());
+        }
+        return ids;
+    }
+
+    /** RRF 融合（Reciprocal Rank Fusion）：score = Σ 1/(k + rank)，k=60 */
+    private List<Long> rrfFuse(List<Long> vectorIds, List<Long> keywordIds) {
+        int k = 60;
+        Map<Long, Double> scores = new HashMap<>();
+        for (int i = 0; i < vectorIds.size(); i++) {
+            scores.merge(vectorIds.get(i), 1.0 / (k + i + 1), Double::sum);
+        }
+        for (int i = 0; i < keywordIds.size(); i++) {
+            scores.merge(keywordIds.get(i), 1.0 / (k + i + 1), Double::sum);
+        }
+        return scores.entrySet().stream()
+                .sorted(Map.Entry.<Long, Double>comparingByValue().reversed())
+                .limit(10)
+                .map(Map.Entry::getKey)
                 .collect(Collectors.toList());
+    }
+
+    /** 加载指标实体并构造候选字符串（供 LLM-1 匹配） */
+    private List<String> buildMetricCandidates(List<Long> metricIds, boolean autoMode) {
         Map<Long, MetricEntity> metricById = new HashMap<>();
         for (MetricEntity metric : metricMapper.selectBatchIds(metricIds)) {
             metricById.put(metric.getId(), metric);
         }
+        // 预加载模型→数据源映射 + 数据源名（自动模式标注用）
         Map<Long, Long> modelDatasource = new HashMap<>();
         List<Long> modelIds = metricById.values().stream()
                 .map(MetricEntity::getModelId).filter(java.util.Objects::nonNull)
@@ -316,8 +404,8 @@ public class ChatService {
             }
         }
         List<String> candidates = new ArrayList<>();
-        for (java.util.Map<String, Object> hit : hits) {
-            MetricEntity metric = metricById.get(((Number) hit.get("ref_id")).longValue());
+        for (Long id : metricIds) {
+            MetricEntity metric = metricById.get(id);
             if (metric == null || metric.getEnabled() == null || metric.getEnabled() != 1) {
                 continue;
             }
@@ -328,10 +416,97 @@ public class ChatService {
                     dsName = datasourceNames.get(dsId);
                 }
             }
-            String content = String.valueOf(hit.get("content"));
-            candidates.add(dsName == null ? content : "[" + dsName + "] " + content);
+            String candidate = buildCandidateString(metric);
+            candidates.add(dsName == null ? candidate : "[" + dsName + "] " + candidate);
         }
         return candidates;
+    }
+
+    /** 构造单条候选字符串：label（指标名: name）：description，口径: filters，标签: tags */
+    private String buildCandidateString(MetricEntity metric) {
+        StringBuilder sb = new StringBuilder();
+        String label = metric.getLabel() != null ? metric.getLabel() : metric.getName();
+        sb.append(label).append("（指标名: ").append(metric.getName()).append("）");
+        if (metric.getDescription() != null && !metric.getDescription().isBlank()) {
+            sb.append("：").append(metric.getDescription());
+        }
+        String filters = buildFilterSummary(metric);
+        if (!filters.isBlank()) {
+            sb.append("，口径: ").append(filters);
+        }
+        if (metric.getTags() != null && !metric.getTags().isBlank()) {
+            sb.append("，标签: ").append(metric.getTags());
+        }
+        return sb.toString();
+    }
+
+    /** 口径筛选摘要（用于候选字符串，供 LLM-1 理解指标范围） */
+    private String buildFilterSummary(MetricEntity metric) {
+        StringBuilder sb = new StringBuilder();
+        appendFilters(sb, metric.getMetricFilters(), "指标筛选");
+        appendFilters(sb, metric.getNumeratorFilters(), "分子筛选");
+        appendFilters(sb, metric.getDenominatorFilters(), "分母筛选");
+        return sb.toString();
+    }
+
+    private void appendFilters(StringBuilder sb, String json, String label) {
+        if (json == null || json.isBlank()) {
+            return;
+        }
+        try {
+            for (com.fasterxml.jackson.databind.JsonNode n : objectMapper.readTree(json)) {
+                if (sb.length() > 0) sb.append("；");
+                sb.append(label).append(" ").append(n.path("dim").asText())
+                        .append(" ").append(n.path("op").asText()).append(" ").append(n.path("value").asText());
+            }
+        } catch (Exception ignore) {
+            if (sb.length() > 0) sb.append("；");
+            sb.append(label).append(": ").append(json);
+        }
+    }
+
+    /** 问题关键词提取（汉字/字母/数字，长度 ≥2，前 8 个） */
+    private static List<String> extractKeywords(String question) {
+        List<String> keywords = new ArrayList<>();
+        if (question == null) {
+            return keywords;
+        }
+        java.util.regex.Matcher matcher = java.util.regex.Pattern
+                .compile("[\\p{IsHan}\\p{Alnum}]{2,}").matcher(question);
+        while (matcher.find() && keywords.size() < 8) {
+            keywords.add(matcher.group());
+        }
+        return keywords;
+    }
+
+    private static String joinNonNull(String... parts) {
+        StringBuilder sb = new StringBuilder();
+        for (String p : parts) {
+            if (p != null && !p.isBlank()) {
+                if (sb.length() > 0) sb.append(" ");
+                sb.append(p);
+            }
+        }
+        return sb.toString();
+    }
+
+    private static int countKeywordHits(MetricEntity metric, List<String> keywords) {
+        String searchText = joinNonNull(metric.getLabel(), metric.getName(),
+                metric.getDescription(), metric.getTags()).toLowerCase();
+        int hits = 0;
+        for (String kw : keywords) {
+            if (searchText.contains(kw.toLowerCase())) {
+                hits++;
+            }
+        }
+        return hits;
+    }
+
+    private static String escapeLike(String keyword) {
+        return keyword.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+                .replace("'", "''");
     }
 
     /** 多轮历史块（XML）：意图重建的依据，轮数由 chat.rewrite.history-rounds 控制 */

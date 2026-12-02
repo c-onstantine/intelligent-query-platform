@@ -35,6 +35,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import com.iqp.common.db.DialectHints;
 import com.iqp.nl2sql.entity.SqlExampleEntity;
@@ -82,7 +83,7 @@ public class Nl2SqlService {
         TerminologyService.Context termCtx = terminologyService.context(datasourceId, question);
         String recallQuestion = termCtx.expandedQuestion();
         float[] questionVector = llmClient.embedding(recallQuestion);
-        List<TableMetaEntity> tables = retrieveTables(datasourceId, questionVector);
+        List<TableMetaEntity> tables = retrieveTables(datasourceId, recallQuestion, questionVector);
         if (tables.isEmpty()) {
             throw new BizException("未召回到相关表，请检查表配置或问题相关性");
         }
@@ -148,28 +149,121 @@ public class Nl2SqlService {
         }
     }
 
-    /** pgvector 表级召回（top-K = iqp.retrieval.table-top-k） */
-    private List<TableMetaEntity> retrieveTables(Long datasourceId, float[] questionVector) {
-        String vectorStr = PgVectorLiteral.of(questionVector);
+    /** 混合表级召回（语义向量 + 精确关键词 → RRF 融合），top-K = iqp.retrieval.table-top-k */
+    private List<TableMetaEntity> retrieveTables(Long datasourceId, String recallQuestion, float[] questionVector) {
         int topK = properties.getRetrieval().getTableTopK();
+        // 1. 语义检索（pgvector 余弦相似度）
+        List<Long> vectorIds = vectorSearchTables(datasourceId, questionVector, topK);
+        // 2. 精确检索（ILIKE 关键词匹配 business_name/description/topic/tags/table_name）
+        List<Long> keywordIds = keywordSearchTables(datasourceId, recallQuestion, topK);
+        // 3. RRF 融合
+        List<Long> fusedIds = rrfFuseIds(vectorIds, keywordIds);
+        if (fusedIds.isEmpty()) {
+            log.info("表混合召回结果为空: datasourceId={}, question={}", datasourceId, recallQuestion);
+            return List.of();
+        }
+        log.info("表混合召回: vector={}, keyword={}, fused={}, datasourceId={}, question={}",
+                vectorIds.size(), keywordIds.size(), fusedIds.size(), datasourceId, recallQuestion);
+        // 4. 加载表实体（仅 chat_enabled 表），按融合排名排序
+        List<TableMetaEntity> tables = tableMetaMapper.selectList(new LambdaQueryWrapper<TableMetaEntity>()
+                .in(TableMetaEntity::getId, fusedIds)
+                .eq(TableMetaEntity::getChatEnabled, 1));
+        Map<Long, TableMetaEntity> tableById = new HashMap<>();
+        for (TableMetaEntity t : tables) {
+            tableById.put(t.getId(), t);
+        }
+        List<TableMetaEntity> ordered = new ArrayList<>();
+        for (Long id : fusedIds) {
+            TableMetaEntity t = tableById.get(id);
+            if (t != null) {
+                ordered.add(t);
+            }
+        }
+        return ordered;
+    }
 
-        List<Long> tableIds = platformJdbcTemplate.queryForList(
+    /** 语义检索：pgvector 余弦相似度 top-K */
+    private List<Long> vectorSearchTables(Long datasourceId, float[] questionVector, int topK) {
+        String vectorStr = PgVectorLiteral.of(questionVector);
+        return platformJdbcTemplate.queryForList(
                 "SELECT ref_id FROM embedding " +
                         "WHERE ref_type = ? AND datasource_id = ? " +
                         "ORDER BY embedding <=> ?::vector LIMIT ?",
                 Long.class, EmbedRefType.TABLE.name(), datasourceId, vectorStr, topK);
-        if (tableIds.isEmpty()) {
+    }
+
+    /** 精确检索：ILIKE 关键词匹配 table_meta 的 business_name/description/topic/tags/table_name，按命中数排序 top-K */
+    private List<Long> keywordSearchTables(Long datasourceId, String question, int topK) {
+        List<String> keywords = extractKeywords(question);
+        if (keywords.isEmpty()) {
             return List.of();
         }
-        List<TableMetaEntity> tables = tableMetaMapper.selectList(new LambdaQueryWrapper<TableMetaEntity>()
-                .in(TableMetaEntity::getId, tableIds)
-                .eq(TableMetaEntity::getChatEnabled, 1));
-        // 按召回得分顺序排序
-        List<TableMetaEntity> ordered = new ArrayList<>();
-        for (Long id : tableIds) {
-            tables.stream().filter(t -> t.getId().equals(id)).findFirst().ifPresent(ordered::add);
+        List<String> conditions = new ArrayList<>();
+        for (String kw : keywords) {
+            String escaped = escapeLike(kw);
+            conditions.add("(business_name ILIKE '%" + escaped + "%' OR description ILIKE '%" + escaped
+                    + "%' OR topic ILIKE '%" + escaped + "%' OR tags ILIKE '%" + escaped
+                    + "%' OR table_name ILIKE '%" + escaped + "%')");
         }
-        return ordered;
+        List<TableMetaEntity> tables = tableMetaMapper.selectList(new LambdaQueryWrapper<TableMetaEntity>()
+                .eq(TableMetaEntity::getDatasourceId, datasourceId)
+                .eq(TableMetaEntity::getChatEnabled, 1)
+                .apply(String.join(" OR ", conditions))
+                .last("LIMIT 50"));
+        // 按命中关键词数降序排序
+        List<TableMetaEntity> scored = new ArrayList<>();
+        for (TableMetaEntity t : tables) {
+            int hitCount = countTableKeywordHits(t, keywords);
+            if (hitCount > 0) {
+                scored.add(t);
+            }
+        }
+        scored.sort((a, b) -> Integer.compare(countTableKeywordHits(b, keywords), countTableKeywordHits(a, keywords)));
+        List<Long> ids = new ArrayList<>();
+        for (int i = 0; i < Math.min(topK, scored.size()); i++) {
+            ids.add(scored.get(i).getId());
+        }
+        return ids;
+    }
+
+    /** RRF 融合（Reciprocal Rank Fusion）：score = Σ 1/(k + rank)，k=60 */
+    private List<Long> rrfFuseIds(List<Long> vectorIds, List<Long> keywordIds) {
+        int k = 60;
+        Map<Long, Double> scores = new HashMap<>();
+        for (int i = 0; i < vectorIds.size(); i++) {
+            scores.merge(vectorIds.get(i), 1.0 / (k + i + 1), Double::sum);
+        }
+        for (int i = 0; i < keywordIds.size(); i++) {
+            scores.merge(keywordIds.get(i), 1.0 / (k + i + 1), Double::sum);
+        }
+        return scores.entrySet().stream()
+                .sorted(Map.Entry.<Long, Double>comparingByValue().reversed())
+                .limit(20)
+                .map(Map.Entry::getKey)
+                .collect(Collectors.toList());
+    }
+
+    private static int countTableKeywordHits(TableMetaEntity table, List<String> keywords) {
+        String searchText = joinTableNonNull(table.getBusinessName(), table.getDescription(),
+                table.getTopic(), table.getTags(), table.getTableName()).toLowerCase();
+        int hits = 0;
+        for (String kw : keywords) {
+            if (searchText.contains(kw.toLowerCase())) {
+                hits++;
+            }
+        }
+        return hits;
+    }
+
+    private static String joinTableNonNull(String... parts) {
+        StringBuilder sb = new StringBuilder();
+        for (String p : parts) {
+            if (p != null && !p.isBlank()) {
+                if (sb.length() > 0) sb.append(" ");
+                sb.append(p);
+            }
+        }
+        return sb.toString();
     }
 
     /** few-shot 双路召回：字面关键词命中优先，向量相似补足（app_config 控制开关/阈值/条数） */

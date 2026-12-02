@@ -138,6 +138,54 @@ public class MetricController {
         return R.ok();
     }
 
+    /** 重新向量化单个指标（修复 embedding 缺失）——仅管理员 */
+    @PostMapping("/{id}/revectorize")
+    @org.springframework.security.access.prepost.PreAuthorize("@authz.isCurrentAdmin()")
+    public R<Void> revectorize(@PathVariable Long id) {
+        MetricEntity metric = require(id);
+        if (metric.getEnabled() == null || metric.getEnabled() != 1) {
+            throw new BizException("指标已停用，无法向量化");
+        }
+        upsertEmbedding(metric);
+        return R.ok();
+    }
+
+    /** 批量重新向量化（按数据源或全部），修复 embedding 表缺失——仅管理员 */
+    @PostMapping("/revectorize-batch")
+    @org.springframework.security.access.prepost.PreAuthorize("@authz.isCurrentAdmin()")
+    @Transactional
+    public R<java.util.Map<String, Object>> revectorizeBatch(
+            @RequestParam(required = false) Long datasourceId) {
+        LambdaQueryWrapper<MetricEntity> wrapper = new LambdaQueryWrapper<MetricEntity>()
+                .eq(MetricEntity::getEnabled, 1);
+        List<MetricEntity> metrics = metricMapper.selectList(wrapper);
+        int success = 0;
+        int fail = 0;
+        List<String> failedNames = new ArrayList<>();
+        for (MetricEntity metric : metrics) {
+            if (datasourceId != null) {
+                Long dsId = resolveDatasourceId(metric);
+                if (!datasourceId.equals(dsId)) {
+                    continue;
+                }
+            }
+            try {
+                upsertEmbedding(metric);
+                success++;
+            } catch (Exception e) {
+                fail++;
+                failedNames.add(metric.getName() + ": " + e.getMessage());
+            }
+        }
+        log.info("批量重向量化完成: datasourceId={}, total={}, success={}, fail={}",
+                datasourceId, metrics.size(), success, fail);
+        return R.ok(java.util.Map.of(
+                "total", metrics.size(),
+                "success", success,
+                "fail", fail,
+                "failed", failedNames));
+    }
+
     /** SQL 预览（不执行）：单指标默认查询。limit=0 表示不拼 LIMIT——预览只验证 SQL 形态，不截断结果 */
     @PostMapping("/{id}/preview")
     public R<java.util.Map<String, Object>> preview(@PathVariable Long id) {
@@ -466,46 +514,25 @@ public class MetricController {
     private void upsertEmbedding(MetricEntity metric) {
         try {
             Long datasourceId = resolveDatasourceId(metric);
-            String definition = switch (metric.getMetricType()) {
-                case "SIMPLE" -> metric.getMeasureName();
-                case "RATIO" -> metric.getNumeratorMeasure() + " / " + metric.getDenominatorMeasure();
-                default -> metric.getExpression();
-            };
-            String content = "[METRIC] " + metric.getName() + "（" + metric.getLabel() + "）"
-                    + (metric.getDescription() == null ? "" : "，" + metric.getDescription())
-                    + " = " + definition
-                    + filterSummary(metric.getMetricFilters())
-                    + filterSummary(metric.getNumeratorFilters(), "（分子筛选:")
-                    + filterSummary(metric.getDenominatorFilters(), "（分母筛选:")
-                    + (metric.getTags() == null ? "" : "，" + metric.getTags());
-            embeddingService.upsert(EmbedRefType.METRIC.name(), metric.getId(), datasourceId, content);
+            // 向量化文本聚焦自然语言（label + description + tags），去掉英文度量名/筛选 JSON/[METRIC] 前缀等噪声
+            StringBuilder content = new StringBuilder();
+            if (metric.getLabel() != null && !metric.getLabel().isBlank()) {
+                content.append(metric.getLabel());
+            }
+            if (metric.getDescription() != null && !metric.getDescription().isBlank()) {
+                if (content.length() > 0) content.append("：");
+                content.append(metric.getDescription());
+            }
+            if (metric.getTags() != null && !metric.getTags().isBlank()) {
+                if (content.length() > 0) content.append("，");
+                content.append(metric.getTags());
+            }
+            if (content.length() == 0) {
+                content.append(metric.getName());
+            }
+            embeddingService.upsert(EmbedRefType.METRIC.name(), metric.getId(), datasourceId, content.toString());
         } catch (Exception e) {
             log.warn("指标向量化失败（不阻断保存）: metricId={}, error={}", metric.getId(), e.getMessage());
-        }
-    }
-
-    /** 口径筛选的可读摘要（入向量描述，提高"退款GMV"类问题召回准确度） */
-    private String filterSummary(String metricFilters) {
-        return filterSummary(metricFilters, "（口径筛选:");
-    }
-
-    private String filterSummary(String metricFilters, String prefix) {
-        if (isBlank(metricFilters)) {
-            return "";
-        }
-        try {
-            StringBuilder sb = new StringBuilder();
-            for (JsonNode n : objectMapper.readTree(metricFilters)) {
-                sb.append("，").append(n.path("dim").asText()).append(" ")
-                        .append(n.path("op").asText()).append(" ").append(n.path("value").asText());
-            }
-            if (sb.length() == 0) {
-                return "";
-            }
-            return prefix + sb.substring(1) + "）";
-        } catch (Exception ignore) {
-            // 解析失败退化为原文
-            return "，筛选: " + metricFilters;
         }
     }
 

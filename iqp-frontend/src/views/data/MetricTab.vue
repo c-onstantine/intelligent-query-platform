@@ -3,6 +3,9 @@
     <AdminCard :title="`指标目录（${list.length}）`">
       <template #actions>
         <AppButton type="primary" @click="openCreate">＋ 新增指标</AppButton>
+        <AppButton v-if="userStore.isAdmin" type="warning" :loading="revectorizing" @click="handleRevectorize">
+          重构向量库
+        </AppButton>
       </template>
       <FilterBar>
         <AppSelect v-model="query.metricType" :options="typeOptions" width="170px" placeholder="全部类型" @change="load" />
@@ -160,16 +163,20 @@
 
 <script setup>
 import { ref, reactive, computed, onMounted } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   listMetrics, getMetric, createMetric, updateMetric, deleteMetric,
-  previewMetric, listSemanticModels, getSemanticModel
+  previewMetric, listSemanticModels, getSemanticModel,
+  revectorizeMetricsBatch
 } from '@/api'
 import { confirmDelete } from '@/utils/confirm'
 import AdminCard from '@/components/common/AdminCard.vue'
 import FormDialog from '@/components/common/FormDialog.vue'
 import CodeBlock from '@/components/common/CodeBlock.vue'
 import { AppButton, AppInput, AppSelect, DataTable, TableAction, StatusTag, FilterBar } from '@/components/base'
+import { useUserStore } from '@/store/user'
+
+const userStore = useUserStore()
 
 const list = ref([])
 const models = ref([])
@@ -184,6 +191,7 @@ const modelDetail = ref(null)
 const numModelDetail = ref(null)
 const denModelDetail = ref(null)
 const tempRef = ref(null)
+const revectorizing = ref(false)
 
 const TYPE_MAP = {
   SIMPLE: { text: '单度量', type: 'primary' },
@@ -404,6 +412,32 @@ async function remove(row) {
   await deleteMetric(row.id)
   ElMessage.success('已删除')
   await load()
+}
+
+async function handleRevectorize() {
+  try {
+    await ElMessageBox.confirm(
+      '将重新向量化所有启用指标（重新生成 embedding），用于修复向量缺失或 content 格式变更后的数据不一致。\n\n此操作会调用 embedding API，可能需要数秒至数十秒，确定继续？',
+      '重构向量库',
+      { type: 'warning', confirmButtonText: '开始重构', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+  revectorizing.value = true
+  try {
+    const res = await revectorizeMetricsBatch(null)
+    const { total, success, fail, failed } = res.data || res
+    if (fail === 0) {
+      ElMessage.success(`重构完成：共 ${total} 个指标，全部成功`)
+    } else {
+      ElMessage.warning(`重构完成：成功 ${success}，失败 ${fail}。失败指标：${(failed || []).join('、')}`)
+    }
+  } catch (e) {
+    ElMessage.error('重构失败：' + (e.message || '未知错误'))
+  } finally {
+    revectorizing.value = false
+  }
 }
 </script>
 
