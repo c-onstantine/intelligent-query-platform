@@ -1,0 +1,766 @@
+package com.iqp.chat.service;
+
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.iqp.common.service.AppConfigService;
+import com.iqp.common.config.IqpProperties;
+import com.iqp.common.exception.BizException;
+import com.iqp.common.util.LlmOutputs;
+import com.iqp.common.util.PgVectorLiteral;
+import com.iqp.datasource.entity.DataSourceEntity;
+import com.iqp.datasource.mapper.DataSourceMapper;
+import com.iqp.llm.service.LlmClient;
+import com.iqp.nl2sql.service.Nl2SqlService;
+import com.iqp.semantic.entity.MetricEntity;
+import com.iqp.semantic.service.MetricQueryEngine;
+import com.iqp.semantic.entity.SemanticModelEntity;
+import com.iqp.semantic.mapper.MetricMapper;
+import com.iqp.semantic.mapper.SemanticModelMapper;
+import com.iqp.security.support.CurrentUser;
+import com.iqp.security.service.SecurityQueryExecutor;
+import lombok.Data;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.stream.Collectors;
+
+import com.iqp.chat.support.ConcurrencyLimiter;
+import com.iqp.chat.entity.ConversationEntity;
+import com.iqp.chat.mapper.ConversationMapper;
+import com.iqp.chat.support.EmbedRefType;
+import com.iqp.chat.entity.MessageEntity;
+import com.iqp.chat.mapper.MessageMapper;
+import com.iqp.chat.support.Prompts;
+import com.iqp.chat.support.TraceContext;
+import com.iqp.nl2sql.service.TargetQueryExecutor;
+import com.iqp.security.service.PermissionService;
+/**
+ * 问数主链路编排（每步埋点，traceId 贯穿）：
+ * 术语匹配 → 指标向量召回（同义词扩展）→ LLM-1（改写+意图+指标匹配+参数）→ 双通道路由
+ * → SecurityQueryExecutor（行权限 + 列脱敏 + query_log）→ LLM-2（总结+图表）。
+ * 会话未绑定数据源时进入自动路由模式：LLM-1 从启用数据源中选择（<available-datasources> 块）。
+ */
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class ChatService {
+
+    private final ConversationMapper conversationMapper;
+    private final MessageMapper messageMapper;
+    private final LlmClient llmClient;
+    private final ObjectMapper objectMapper;
+    private final IqpProperties properties;
+    private final JdbcTemplate platformJdbcTemplate;
+    private final MetricQueryEngine metricQueryEngine;
+    private final MetricMapper metricMapper;
+    private final SemanticModelMapper modelMapper;
+    private final DataSourceMapper dataSourceMapper;
+    private final com.iqp.security.service.PermissionService permissionService;
+    private final Nl2SqlService nl2SqlService;
+    private final SecurityQueryExecutor securityQueryExecutor;
+    private final TerminologyService terminologyService;
+    private final LlmInvoker llmInvoker;
+    private final AppConfigService appConfigService;
+    private final ForecastService forecastService;
+    private final CacheService cacheService;
+    private final ConcurrencyLimiter concurrencyLimiter;
+
+    @Data
+    public static class AskResult {
+        private Long conversationId;
+        private Long userMessageId;
+        private Long assistantMessageId;
+        private String traceId;
+        private String rewrittenQuestion;
+        private String intent;
+        private String routeChannel;
+        private Long datasourceId;
+        private String sqlText;
+        private List<Object> sqlParams = new ArrayList<>();
+        private List<String> resultColumns = new ArrayList<>();
+        private List<Map<String, Object>> resultRows = new ArrayList<>();
+        private long rowCount;
+        private String summary;
+        private Map<String, Object> chart;
+        private List<String> suggestions = new ArrayList<>();
+        private String clarification;
+        private List<String> clarificationOptions = new ArrayList<>();
+        private long elapsedMs;
+        private Long matchedMetricId;
+        private String matchedMetricName;
+        private MetricQueryEngine.TimeRange timeRange;
+        private List<String> queryDimensions = new ArrayList<>();
+        private List<MetricQueryEngine.Filter> queryFilters = new ArrayList<>();
+        private String comparison;
+        private Integer predictionHorizonDays;
+    }
+
+    @Transactional
+    public ConversationEntity createConversation(Long datasourceId) {
+        return newConversation(CurrentUser.require(), datasourceId);
+    }
+
+    @Transactional
+    public AskResult ask(Long conversationId, Long datasourceId, String question) {
+        return askCore(conversationId, datasourceId, question, null);
+    }
+
+    @Transactional
+    public AskResult askCore(Long conversationId, Long datasourceId, String question, java.util.function.Consumer<String> onProgress) {
+        long start = System.currentTimeMillis();
+        Long userId = CurrentUser.require();
+        concurrencyLimiter.acquire(userId);
+        ConversationEntity conversation = ensureConversation(conversationId, userId, datasourceId);
+        Long fixedDsId = conversation.getDatasourceId();
+
+        // 缓存查询（仅手动模式：数据源已知；自动模式数据源待路由，不缓存）
+        if (fixedDsId != null) {
+            AskResult cached = cacheService.get(userId, fixedDsId, question);
+            if (cached != null) {
+                return cached;
+            }
+        }
+
+        // 自动路由模式：会话未绑定数据源 → LLM-1 从启用数据源中选择（叠加可见性过滤）
+        boolean autoMode = fixedDsId == null;
+        List<DataSourceEntity> availableDatasources = List.of();
+        if (autoMode) {
+            java.util.Set<Long> visibleIds = permissionService.visibleDatasourceIds(userId);
+            availableDatasources = dataSourceMapper.selectList(new LambdaQueryWrapper<DataSourceEntity>()
+                            .eq(DataSourceEntity::getStatus, 1)
+                            .orderByAsc(DataSourceEntity::getId)).stream()
+                    .filter(ds -> visibleIds == null || visibleIds.contains(ds.getId()))
+                    .collect(Collectors.toList());
+            if (availableDatasources.isEmpty()) {
+                throw new BizException("当前账号没有可用的数据源，请联系管理员开通权限");
+            }
+        } else {
+            requireVisibleDatasource(userId, fixedDsId);
+        }
+
+        String traceId = UUID.randomUUID().toString().replace("-", "");
+        MessageEntity userMsg = new MessageEntity();
+        userMsg.setConversationId(conversation.getId());
+        userMsg.setTraceId(traceId);
+        userMsg.setRole("USER");
+        userMsg.setQuestion(question);
+        messageMapper.insert(userMsg);
+
+        TraceContext ctx = TraceContext.builder()
+                .traceId(traceId)
+                .messageId(userMsg.getId())
+                .conversationId(conversation.getId())
+                .userId(userId)
+                .build();
+
+        AskResult result = new AskResult();
+        result.setConversationId(conversation.getId());
+        result.setUserMessageId(userMsg.getId());
+        result.setTraceId(traceId);
+
+        try {
+            // 术语匹配（字面命中）：口径注入 LLM-1 + 同义词扩展指标召回（仅手动模式，术语/向量按数据源隔离）
+            String termBlock = "";
+            String recallQuestion = question;
+            if (!autoMode) {
+                TerminologyService.Context termCtx = terminologyService.context(fixedDsId, question);
+                termBlock = termCtx.promptBlock();
+                recallQuestion = termCtx.expandedQuestion();
+            }
+
+            List<String> candidates = retrieveMetrics(fixedDsId, recallQuestion, autoMode);
+            String historyBlock = buildHistoryBlock(conversation.getId());
+            String datasourceBlock = autoMode ? buildDatasourceBlock(availableDatasources) : null;
+            if (onProgress != null) onProgress.accept("intent");
+            JsonNode decision = decide(ctx, question, historyBlock, candidates, termBlock, datasourceBlock);
+            applyDecision(result, decision);
+            log.info("意图识别结果: intent={}, routeChannel={}, matchedMetric={}, clarification={}, clarifyOptions={}",
+                    result.getIntent(), result.getRouteChannel(), result.getMatchedMetricName(),
+                    result.getClarification(), result.getClarificationOptions().size());
+
+            // 自动模式数据源解析（数据源澄清优先于指标澄清：无数据源寸步难行）
+            if (autoMode) {
+                Long resolvedDsId = resolveDatasource(decision, availableDatasources);
+                if (resolvedDsId == null) {
+                    result.setIntent("CLARIFY");
+                    result.setDatasourceId(null);
+                    result.setClarification("我无法从问题中判断您想查询哪个数据源，请明确数据源或从左侧手动选择");
+                    result.setClarificationOptions(availableDatasources.stream()
+                            .map(DataSourceEntity::getName).collect(Collectors.toList()));
+                    saveAssistant(conversation.getId(), result);
+                    return result;
+                }
+                result.setDatasourceId(resolvedDsId);
+                validateMetricDatasource(result, resolvedDsId);
+            } else {
+                result.setDatasourceId(fixedDsId);
+            }
+
+            if (result.getClarification() != null) {
+                result.setIntent("CLARIFY");
+                saveAssistant(conversation.getId(), result);
+                return result;
+            }
+            if ("GREETING".equals(result.getIntent()) || "OUT_OF_SCOPE".equals(result.getIntent())) {
+                result.setSummary("你好！我是智能问数助手，可以直接问我业务数据，例如：近30天华东大区GMV是多少？");
+                saveAssistant(conversation.getId(), result);
+                return result;
+            }
+
+            // 数据预测：代码算数（线性回归），LLM 只解读；无指标目标时降级普通查询
+            if ("PREDICT".equals(result.getIntent())) {
+                if (result.getMatchedMetricName() != null) {
+                    handlePredict(ctx, result);
+                    result.setElapsedMs(System.currentTimeMillis() - start);
+                    saveAssistant(conversation.getId(), result);
+                    return result;
+                }
+                result.setIntent("QUERY_TABLE");
+            }
+
+            if (onProgress != null) onProgress.accept("route");
+            executeRouted(ctx, result.getDatasourceId(), result);
+            if (onProgress != null) onProgress.accept("summarize");
+            summarize(ctx, question, result);
+            result.setElapsedMs(System.currentTimeMillis() - start);
+            saveAssistant(conversation.getId(), result);
+            // 自动命名：首次提问后用问题摘要作为会话标题
+            autoTitleConversation(conversation, question);
+            // 仅缓存有 summary 的结果，避免空白结果被缓存放大
+            if (result.getSummary() != null && !result.getSummary().isBlank()) {
+                cacheService.put(userId, result.getDatasourceId(), question, result);
+            }
+            return result;
+        } catch (Exception e) {
+            log.error("问数链路异常: question={}, error={}", question, e.getMessage(), e);
+            throw new BizException("问数失败: " + e.getMessage());
+        } finally {
+            concurrencyLimiter.release(userId);
+        }
+    }
+
+    private ConversationEntity ensureConversation(Long conversationId, Long userId, Long datasourceId) {
+        if (conversationId != null) {
+            ConversationEntity conversation = conversationMapper.selectById(conversationId);
+            if (conversation == null || !conversation.getUserId().equals(userId)) {
+                throw new BizException(403, "会话不存在或无权限");
+            }
+            return conversation;
+        }
+        return newConversation(userId, datasourceId);
+    }
+
+    private ConversationEntity newConversation(Long userId, Long datasourceId) {
+        ConversationEntity conversation = new ConversationEntity();
+        conversation.setUserId(userId);
+        conversation.setDatasourceId(datasourceId);
+        conversation.setTitle("新对话");
+        conversation.setStatus(1);
+        conversationMapper.insert(conversation);
+        return conversation;
+    }
+
+    /**
+     * 指标向量召回（METRIC top-10，query 已做术语同义词扩展）。
+     * 自动路由模式：跨数据源召回，候选行前置 [数据源名] 标注供 LLM-1 判断归属。
+     */
+    private List<String> retrieveMetrics(Long datasourceId, String recallQuestion, boolean autoMode) {
+        String vector = PgVectorLiteral.of(llmClient.embedding(recallQuestion));
+        String sql = "SELECT ref_id, content FROM embedding WHERE ref_type = ? "
+                + (autoMode ? "" : "AND datasource_id = ? ")
+                + "ORDER BY embedding <=> ?::vector LIMIT 10";
+        List<Map<String, Object>> hits = autoMode
+                ? platformJdbcTemplate.queryForList(sql, EmbedRefType.METRIC.name(), vector)
+                : platformJdbcTemplate.queryForList(sql, EmbedRefType.METRIC.name(), datasourceId, vector);
+        if (hits.isEmpty()) {
+            return List.of();
+        }
+        if (!autoMode) {
+            return hits.stream().map(h -> String.valueOf(h.get("content"))).collect(Collectors.toList());
+        }
+        // 自动模式：指标 → 模型 → 数据源名，构造带归属标注的候选行
+        List<Long> metricIds = hits.stream()
+                .map(h -> ((Number) h.get("ref_id")).longValue())
+                .collect(Collectors.toList());
+        Map<Long, MetricEntity> metricById = new HashMap<>();
+        for (MetricEntity metric : metricMapper.selectBatchIds(metricIds)) {
+            metricById.put(metric.getId(), metric);
+        }
+        Map<Long, Long> modelDatasource = new HashMap<>();
+        List<Long> modelIds = metricById.values().stream()
+                .map(MetricEntity::getModelId).filter(java.util.Objects::nonNull)
+                .distinct().collect(Collectors.toList());
+        if (!modelIds.isEmpty()) {
+            for (SemanticModelEntity model : modelMapper.selectBatchIds(modelIds)) {
+                modelDatasource.put(model.getId(), model.getDatasourceId());
+            }
+        }
+        Map<Long, String> datasourceNames = new HashMap<>();
+        List<Long> dsIds = modelDatasource.values().stream()
+                .filter(java.util.Objects::nonNull).distinct().collect(Collectors.toList());
+        if (!dsIds.isEmpty()) {
+            for (DataSourceEntity ds : dataSourceMapper.selectBatchIds(dsIds)) {
+                datasourceNames.put(ds.getId(), ds.getName());
+            }
+        }
+        List<String> candidates = new ArrayList<>();
+        for (java.util.Map<String, Object> hit : hits) {
+            MetricEntity metric = metricById.get(((Number) hit.get("ref_id")).longValue());
+            if (metric == null || metric.getEnabled() == null || metric.getEnabled() != 1) {
+                continue;
+            }
+            String dsName = null;
+            if (metric.getModelId() != null) {
+                Long dsId = modelDatasource.get(metric.getModelId());
+                if (dsId != null) {
+                    dsName = datasourceNames.get(dsId);
+                }
+            }
+            String content = String.valueOf(hit.get("content"));
+            candidates.add(dsName == null ? content : "[" + dsName + "] " + content);
+        }
+        return candidates;
+    }
+
+    /** 多轮历史块（XML）：意图重建的依据，轮数由 chat.rewrite.history-rounds 控制 */
+    private String buildHistoryBlock(Long conversationId) {
+        int rounds = appConfigService.getInt("chat.rewrite.history-rounds", 5);
+        if (rounds <= 0) {
+            return "（无历史对话）";
+        }
+        List<MessageEntity> recent = messageMapper.selectList(new LambdaQueryWrapper<MessageEntity>()
+                .eq(MessageEntity::getConversationId, conversationId)
+                .in(MessageEntity::getRole, List.of("USER", "ASSISTANT"))
+                .orderByDesc(MessageEntity::getId)
+                .last("LIMIT " + rounds * 2));
+        if (recent.isEmpty()) {
+            return "（无历史对话）";
+        }
+        List<MessageEntity> ascending = new ArrayList<>(recent);
+        Collections.reverse(ascending);
+        StringBuilder sb = new StringBuilder("<conversation-history>\n");
+        int roundIndex = 0;
+        boolean roundOpen = false;
+        for (MessageEntity m : ascending) {
+            if ("USER".equals(m.getRole())) {
+                if (roundOpen) {
+                    sb.append("  </round>\n");
+                }
+                roundIndex++;
+                roundOpen = true;
+                sb.append("  <round index=\"").append(roundIndex).append("\">\n")
+                        .append("    <user-question>").append(escapeXml(m.getQuestion()))
+                        .append("</user-question>\n");
+            } else {
+                String answer = m.getSummary() == null ? "（已回答）" : m.getSummary();
+                sb.append("    <assistant-answer>").append(escapeXml(answer))
+                        .append("</assistant-answer>\n");
+                if (roundOpen) {
+                    sb.append("  </round>\n");
+                    roundOpen = false;
+                }
+            }
+        }
+        if (roundOpen) {
+            sb.append("  </round>\n");
+        }
+        return sb.append("</conversation-history>\n").toString();
+    }
+
+    /** 自动路由模式的数据源候选块 */
+    private String buildDatasourceBlock(List<DataSourceEntity> datasources) {
+        StringBuilder sb = new StringBuilder("<available-datasources>\n");
+        for (DataSourceEntity ds : datasources) {
+            sb.append("  <datasource id=\"").append(ds.getId())
+                    .append("\" name=\"").append(escapeXml(ds.getName())).append("\"/>\n");
+        }
+        return sb.append("</available-datasources>\n").toString();
+    }
+
+    /** 手动模式数据源可见性硬校验：会话绑定的数据源不在可见集内时拒绝查询 */
+    private void requireVisibleDatasource(Long userId, Long datasourceId) {
+        java.util.Set<Long> visibleIds = permissionService.visibleDatasourceIds(userId);
+        if (visibleIds != null && !visibleIds.contains(datasourceId)) {
+            throw new BizException(403, "当前账号无权访问该数据源，请联系管理员开通权限");
+        }
+    }
+
+    /** 解析 LLM-1 输出的 datasource_id（不在启用列表视为未判断 → null） */
+    private Long resolveDatasource(JsonNode decision, List<DataSourceEntity> available) {
+        JsonNode dsNode = decision.path("datasource_id");
+        Long dsId;
+        if (dsNode.isNumber()) {
+            dsId = dsNode.asLong();
+        } else if (dsNode.isTextual() && dsNode.asText().trim().matches("\\d+")) {
+            dsId = Long.parseLong(dsNode.asText().trim());
+        } else {
+            return null;
+        }
+        for (DataSourceEntity ds : available) {
+            if (ds.getId().equals(dsId)) {
+                return dsId;
+            }
+        }
+        return null;
+    }
+
+    /** 自动模式跨库防护：matched_metric 所属数据源与 LLM-1 选定不一致 → 清除指标走 NL2SQL */
+    private void validateMetricDatasource(AskResult result, Long resolvedDsId) {
+        if (result.getMatchedMetricId() == null) {
+            return;
+        }
+        MetricEntity metric = metricMapper.selectById(result.getMatchedMetricId());
+        SemanticModelEntity model = metric == null || metric.getModelId() == null
+                ? null : modelMapper.selectById(metric.getModelId());
+        if (model == null || !resolvedDsId.equals(model.getDatasourceId())) {
+            log.warn("自动路由跨库防护：指标 {} 不属于数据源 {}，降级 NL2SQL",
+                    result.getMatchedMetricName(), resolvedDsId);
+            result.setRouteChannel(null);
+            result.setMatchedMetricId(null);
+            result.setMatchedMetricName(null);
+        }
+    }
+
+    private static String escapeXml(String s) {
+        if (s == null) {
+            return "";
+        }
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+    }
+
+    /** LLM-1：改写 + 意图 + 指标匹配（单次调用，结构化 JSON 输出；术语口径注入；埋点 INTENT） */
+    private JsonNode decide(TraceContext ctx, String question, String historyBlock,
+                            List<String> candidates, String termBlock, String datasourceBlock) {
+        String candidateBlock = candidates.isEmpty() ? "（无候选指标）" : String.join("\n", candidates);
+        String userPrompt = "当前日期：" + LocalDate.now() + "\n\n" +
+                (termBlock == null || termBlock.isBlank() ? "" : termBlock + "\n") +
+                (datasourceBlock == null || datasourceBlock.isBlank() ? "" : datasourceBlock) +
+                historyBlock + "\n" +
+                "候选指标：\n" + candidateBlock + "\n\n" +
+                "用户问题：" + question;
+        LlmClient.ChatResult chat = llmInvoker.call(ctx, "INTENT", Prompts.INTENT_SYSTEM, userPrompt);
+        return LlmOutputs.parseJson(objectMapper, chat.getContent());
+    }
+
+    private void applyDecision(AskResult result, JsonNode decision) {
+        result.setRewrittenQuestion(LlmOutputs.text(decision, "rewritten_query", null));
+        String intent = LlmOutputs.text(decision, "intent", "QUERY_TABLE");
+        result.setIntent(intent);
+        JsonNode prediction = decision.path("prediction");
+        if (prediction.isObject() && prediction.path("horizon_days").asInt(0) > 0) {
+            result.setPredictionHorizonDays(prediction.path("horizon_days").asInt());
+        }
+        if (decision.path("need_clarification").asBoolean(false)) {
+            result.setClarification(LlmOutputs.text(decision, "clarification", "需要澄清您的问题"));
+            JsonNode options = decision.path("clarification_options");
+            if (options.isArray()) {
+                options.forEach(o -> result.getClarificationOptions().add(o.asText()));
+            }
+            return;
+        }
+        JsonNode matched = decision.path("matched_metric");
+        String metricName = matched.isObject() && matched.has("name")
+                ? matched.path("name").asText(null) : null;
+        if (metricName == null || metricName.isBlank()) {
+            return;
+        }
+        MetricEntity metric = metricMapper.selectOne(new LambdaQueryWrapper<MetricEntity>()
+                .eq(MetricEntity::getName, metricName).last("LIMIT 1"));
+        if (metric == null || metric.getEnabled() == null || metric.getEnabled() != 1) {
+            log.warn("LLM 匹配的指标不存在或已停用，走 NL2SQL 兜底: {}", metricName);
+            return;
+        }
+        result.setRouteChannel("SEMANTIC");
+        if (!"PREDICT".equals(result.getIntent())) {
+            result.setIntent("QUERY_METRIC");
+        }
+        result.setMatchedMetricId(metric.getId());
+        result.setMatchedMetricName(metric.getName());
+
+        JsonNode timeRange = decision.path("time_range");
+        if (timeRange.isObject()) {
+            MetricQueryEngine.TimeRange tr = new MetricQueryEngine.TimeRange();
+            String period = timeRange.path("period").asText(null);
+            if (period != null && !period.isBlank()) {
+                tr.setPeriod(period.trim());
+            } else {
+                String start = timeRange.path("start").asText(null);
+                String end = timeRange.path("end").asText(null);
+                if (start != null && !start.isBlank()) {
+                    tr.setStart(LocalDate.parse(start.trim()));
+                }
+                if (end != null && !end.isBlank()) {
+                    tr.setEnd(LocalDate.parse(end.trim()));
+                }
+            }
+            if (tr.getPeriod() != null || tr.getStart() != null || tr.getEnd() != null) {
+                result.setTimeRange(tr);
+            }
+        }
+        JsonNode dims = decision.path("dimensions");
+        if (dims.isArray()) {
+            dims.forEach(d -> {
+                String v = d.asText(null);
+                if (v != null && !v.isBlank()) {
+                    result.getQueryDimensions().add(v.trim());
+                }
+            });
+        }
+        JsonNode filters = decision.path("filters");
+        if (filters.isArray()) {
+            filters.forEach(f -> {
+                String dim = f.path("dim").asText(null);
+                String op = f.path("op").asText(null);
+                if (dim == null || dim.isBlank() || op == null || op.isBlank()) {
+                    return;
+                }
+                MetricQueryEngine.Filter filter = new MetricQueryEngine.Filter();
+                filter.setDim(dim.trim());
+                filter.setOp(op.trim().toUpperCase());
+                filter.setValue(f.path("value").asText(null));
+                result.getQueryFilters().add(filter);
+            });
+        }
+        String comparison = LlmOutputs.text(decision, "comparison", null);
+        if (comparison != null && comparison.matches("YOY|MOM|DOD")) {
+            result.setComparison(comparison);
+        }
+    }
+
+    /** 数据预测：ForecastService 线性回归（代码算数）→ LLM-2 只解读（step=FORECAST） */
+    private void handlePredict(TraceContext ctx, AskResult result) {
+        int horizon = result.getPredictionHorizonDays() == null ? 30 : result.getPredictionHorizonDays();
+        result.setRouteChannel("SEMANTIC");
+        Map<String, Object> forecastData;
+        try {
+            forecastData = forecastService.forecast(ctx, result.getDatasourceId(),
+                    result.getMatchedMetricName(), horizon);
+        } catch (BizException e) {
+            result.setSummary(e.getMessage());
+            return;
+        }
+        result.setChart(forecastData);
+        interpretForecast(ctx, result, forecastData);
+    }
+
+    /** LLM-2 预测解读（数字与代码算出一致，禁止改变） */
+    private void interpretForecast(TraceContext ctx, AskResult result, Map<String, Object> forecastData) {
+        String userPrompt = "预测结果 JSON：\n" + toJson(forecastData) + "\n\n请输出 JSON：";
+        LlmClient.ChatResult chat = llmInvoker.call(ctx, "FORECAST", Prompts.FORECAST_SYSTEM, userPrompt);
+        JsonNode node = LlmOutputs.parseJson(objectMapper, chat.getContent());
+        String summary = LlmOutputs.text(node, "summary", null);
+        if (summary == null || summary.isBlank()) {
+            summary = "预测已完成，详见下方图表与建议。";
+        }
+        result.setSummary(summary);
+        applySuggestions(result, node);
+    }
+
+    private void executeRouted(TraceContext ctx, Long datasourceId, AskResult result) {
+        log.info("问数路由开始: routeChannel={}, matchedMetric={}, rewrittenQuestion={}",
+                result.getRouteChannel(), result.getMatchedMetricName(), result.getRewrittenQuestion());
+        if ("SEMANTIC".equals(result.getRouteChannel()) && result.getMatchedMetricName() != null) {
+            try {
+                MetricQueryEngine.QueryRequest request = new MetricQueryEngine.QueryRequest();
+                request.setMetrics(List.of(result.getMatchedMetricName()));
+                request.setDimensions(result.getQueryDimensions());
+                request.setTimeRange(result.getTimeRange());
+                request.setFilters(result.getQueryFilters());
+                request.setComparison(result.getComparison());
+                request.setLimit(100);
+                MetricQueryEngine.BuiltSql built = metricQueryEngine.build(datasourceId, request);
+                result.setSqlText(built.sql());
+                result.setSqlParams(built.params());
+                log.info("语义层 SQL 生成成功: metric={}, sql={}", result.getMatchedMetricName(), built.sql());
+            } catch (BizException e) {
+                log.warn("语义层查询失败，降级 NL2SQL: metric={}, error={}",
+                        result.getMatchedMetricName(), e.getMessage());
+                result.setRouteChannel("NL2SQL");
+                result.setMatchedMetricId(null);
+                result.setMatchedMetricName(null);
+            }
+        }
+        if (!"SEMANTIC".equals(result.getRouteChannel())) {
+            Nl2SqlService.GenerationResult generated = nl2SqlService.generate(ctx, datasourceId, result.getRewrittenQuestion());
+            result.setRouteChannel("NL2SQL");
+            result.setSqlText(generated.getSql());
+            result.setSqlParams(generated.getParams());
+            log.info("NL2SQL SQL 生成成功: sql={}", generated.getSql());
+        }
+        com.iqp.nl2sql.service.TargetQueryExecutor.QueryResult executed =
+                securityQueryExecutor.execute(ctx, datasourceId, result.getRouteChannel(),
+                        result.getSqlText(), result.getSqlParams());
+        result.setResultColumns(executed.getColumns());
+        result.setResultRows(executed.getRows());
+        result.setRowCount(executed.getRowCount());
+        log.info("查询执行完成: channel={}, columns={}, rowCount={}",
+                result.getRouteChannel(), executed.getColumns().size(), executed.getRowCount());
+    }
+
+    /** LLM-2：总结 + 图表推荐（埋点 SUMMARY） */
+    private void summarize(TraceContext ctx, String question, AskResult result) {
+        List<String> columns = result.getResultColumns();
+        if (columns.isEmpty()) {
+            // 空结果诊断（不调 LLM-2，直接给出可操作建议）
+            result.setSummary("当前条件下没有查到数据。可能原因：① 时间范围内无数据；"
+                    + "② 筛选值与库中实际取值不一致（如中文标签与英文编码）；③ 数据尚未入库。");
+            result.setSuggestions(List.of(
+                    "尝试放宽时间范围（如近 90 天）",
+                    "去掉部分筛选条件后重试",
+                    "确认筛选维度在库中的实际取值"));
+            return;
+        }
+        List<Map<String, Object>> sample = result.getResultRows().size() > 20
+                ? result.getResultRows().subList(0, 20) : result.getResultRows();
+        String userPrompt = "问句：" + question + "\n" +
+                "结果列：" + columns + "\n" +
+                "总行数：" + result.getRowCount() + "\n" +
+                "数据样例：" + toJson(sample) + "\n\n请输出 JSON：";
+        LlmClient.ChatResult chat = llmInvoker.call(ctx, "SUMMARY", Prompts.SUMMARY_SYSTEM, userPrompt);
+        JsonNode node = LlmOutputs.parseJson(objectMapper, chat.getContent());
+        String summary = LlmOutputs.text(node, "summary", null);
+        if (summary == null || summary.isBlank()) {
+            log.warn("LLM-2 返回的 summary 为空，使用兜底文案: rowCount={}", result.getRowCount());
+            summary = "查询已完成，共 " + result.getRowCount() + " 行结果，详见下方数据表。";
+        }
+        result.setSummary(summary);
+        JsonNode chart = node.path("chart");
+        if (chart.isObject()) {
+            result.setChart(objectMapper.convertValue(chart, Map.class));
+        }
+        applySuggestions(result, node);
+    }
+
+    /** 追问建议：chat.followup.enabled 关闭时丢弃 LLM-2 输出 */
+    private void applySuggestions(AskResult result, JsonNode node) {
+        result.setSuggestions(appConfigService.getBool("chat.followup.enabled", true)
+                ? LlmOutputs.stringList(node.path("suggestions")) : List.of());
+    }
+
+    private void saveAssistant(Long conversationId, AskResult result) {
+        MessageEntity assistant = new MessageEntity();
+        assistant.setConversationId(conversationId);
+        assistant.setTraceId(result.getTraceId());
+        assistant.setRole("ASSISTANT");
+        assistant.setDatasourceId(result.getDatasourceId());
+        assistant.setRewrittenQuestion(result.getRewrittenQuestion());
+        assistant.setIntent(result.getIntent());
+        assistant.setRouteChannel(result.getRouteChannel());
+        assistant.setMatchedMetricId(result.getMatchedMetricId());
+        assistant.setSqlText(result.getSqlText());
+        assistant.setSqlParams(result.getSqlParams() == null ? null : toJson(result.getSqlParams()));
+        assistant.setResultColumns(toJson(result.getResultColumns()));
+        assistant.setResultRows(toJson(result.getResultRows()));
+        assistant.setRowCount(result.getRowCount());
+        assistant.setSummary(result.getClarification() != null ? result.getClarification() : result.getSummary());
+        assistant.setChartConfig(result.getChart() == null ? null : toJson(result.getChart()));
+        assistant.setSuggestions(toJson(result.getSuggestions()));
+        assistant.setClarifyOptions(result.getClarificationOptions().isEmpty() ? null : toJson(result.getClarificationOptions()));
+        assistant.setElapsedMs(result.getElapsedMs());
+        messageMapper.insert(assistant);
+        result.setAssistantMessageId(assistant.getId());
+    }
+
+    private String toJson(Object value) {
+        try {
+            return objectMapper.writeValueAsString(value);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 自动命名：首次成功提问后，用问题摘要（≤20字）替换默认标题"新对话" */
+    private void autoTitleConversation(ConversationEntity conversation, String question) {
+        if (conversation == null || question == null || question.isBlank()) {
+            return;
+        }
+        if (!"新对话".equals(conversation.getTitle())) {
+            return;  // 已命名过，不覆盖
+        }
+        String title = question.length() > 20 ? question.substring(0, 20) + "…" : question;
+        conversation.setTitle(title);
+        conversationMapper.updateById(conversation);
+    }
+
+    public List<ConversationEntity> listConversations() {
+        Long userId = CurrentUser.require();
+        return conversationMapper.selectList(new LambdaQueryWrapper<ConversationEntity>()
+                .eq(ConversationEntity::getUserId, userId)
+                .orderByDesc(ConversationEntity::getUpdatedAt)
+                .last("LIMIT 100"));
+    }
+
+    /** 会话重命名 */
+    @Transactional
+    public ConversationEntity renameConversation(Long conversationId, String title) {
+        Long userId = CurrentUser.require();
+        ConversationEntity conversation = conversationMapper.selectById(conversationId);
+        if (conversation == null || !conversation.getUserId().equals(userId)) {
+            throw new BizException(403, "会话不存在或无权限");
+        }
+        conversation.setTitle(title.trim());
+        conversationMapper.updateById(conversation);
+        return conversation;
+    }
+
+    /** 批量删除会话 */
+    @Transactional
+    public int deleteConversations(List<Long> ids) {
+        Long userId = CurrentUser.require();
+        int count = 0;
+        for (Long id : ids) {
+            ConversationEntity conversation = conversationMapper.selectById(id);
+            if (conversation != null && conversation.getUserId().equals(userId)) {
+                conversationMapper.deleteById(id);
+                count++;
+            }
+        }
+        return count;
+    }
+
+    public List<MessageEntity> listMessages(Long conversationId) {
+        Long userId = CurrentUser.require();
+        ConversationEntity conversation = conversationMapper.selectById(conversationId);
+        if (conversation == null || !conversation.getUserId().equals(userId)) {
+            throw new BizException(403, "会话不存在或无权限");
+        }
+        return messageMapper.selectList(new LambdaQueryWrapper<MessageEntity>()
+                .eq(MessageEntity::getConversationId, conversationId)
+                .orderByAsc(MessageEntity::getId));
+    }
+
+    /** SSE 流式问数：推送链路进度事件（intent→route→summarize）→ 完整结果 → done */
+    public void askStream(Long conversationId, Long datasourceId, String question, SseEmitter emitter) {
+        try {
+            AskResult result = askCore(conversationId, datasourceId, question, progress -> {
+                try {
+                    emitter.send(SseEmitter.event().name("progress").data(progress));
+                } catch (Exception e) {
+                    log.debug("SSE progress 推送失败（emitter 可能已超时）: {}", e.getMessage());
+                }
+            });
+            emitter.send(SseEmitter.event().name("result").data(toJson(result)));
+            emitter.send(SseEmitter.event().name("done").data("[" + result.getAssistantMessageId() + "]"));
+            emitter.complete();
+        } catch (Exception e) {
+            log.error("SSE 问数异常: {}", e.getMessage(), e);
+            try {
+                emitter.send(SseEmitter.event().name("error").data(e.getMessage() == null ? "问数失败" : e.getMessage()));
+            } catch (Exception ignored) {
+            }
+            emitter.completeWithError(e);
+        }
+    }
+}

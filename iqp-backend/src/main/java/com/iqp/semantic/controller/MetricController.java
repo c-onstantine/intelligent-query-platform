@@ -1,0 +1,523 @@
+package com.iqp.semantic.controller;
+
+import org.springframework.security.access.prepost.PreAuthorize;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.iqp.chat.service.EmbeddingService;
+import com.iqp.chat.support.EmbedRefType;
+import com.iqp.common.api.R;
+import com.iqp.common.exception.BizException;
+import com.iqp.common.sql.SqlLiterals;
+import com.iqp.semantic.mapper.MetricMapper;
+import com.iqp.semantic.mapper.SemanticModelMapper;
+import com.iqp.semantic.mapper.SmDimensionMapper;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import lombok.Data;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.validation.annotation.Validated;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
+import com.iqp.semantic.entity.MetricEntity;
+import com.iqp.semantic.service.MetricQueryEngine;
+import com.iqp.semantic.entity.SemanticModelEntity;
+import com.iqp.semantic.entity.SmDimensionEntity;
+/**
+ * 统一指标管理（SIMPLE / RATIO / DERIVED）。
+ * 时间/过滤/分组/同环比为查询时参数（见 QueryController），不进指标定义。
+ */
+@Slf4j
+@PreAuthorize("@authz.hasPermission('data:metric')")
+@RestController
+@RequestMapping("/api/v1/metrics")
+@RequiredArgsConstructor
+@Validated
+public class MetricController {
+
+    private final MetricMapper metricMapper;
+    private final SemanticModelMapper modelMapper;
+    private final SmDimensionMapper dimensionMapper;
+    private final MetricQueryEngine queryEngine;
+    private final EmbeddingService embeddingService;
+    private final ObjectMapper objectMapper;
+
+    // ==================== 请求结构 ====================
+
+    @Data
+    public static class MetricSaveReq {
+        @NotBlank(message = "指标名不能为空")
+        private String name;
+        @NotBlank(message = "业务名称不能为空")
+        private String label;
+        private String description;
+        @NotBlank(message = "指标类型不能为空")
+        private String metricType;
+        /** SIMPLE / RATIO：所属模型 */
+        private Long modelId;
+        /** SIMPLE：引用度量名 */
+        private String measureName;
+        /** RATIO：分子度量名 */
+        private String numeratorMeasure;
+        /** RATIO：分母度量名（新版语义：引用指标名；旧版兼容：模型内度量名） */
+        private String denominatorMeasure;
+        /** RATIO：分子口径筛选器（JSON 数组，作用于分子指标底层度量） */
+        private String numeratorFilters;
+        /** RATIO：分母口径筛选器（JSON 数组，作用于分母指标底层度量） */
+        private String denominatorFilters;
+        /** DERIVED：表达式（引用其它指标名 + 四则运算） */
+        private String expression;
+        /** 指标级筛选器（口径固化，JSON 数组: [{"dim":"status","op":"=","value":"refunded"}]） */
+        private String metricFilters;
+        private String owner;
+        private String tags;
+        private Integer enabled;
+    }
+
+    // ==================== CRUD ====================
+
+    @GetMapping
+    public R<List<MetricEntity>> list(@RequestParam(required = false) String metricType,
+                                      @RequestParam(required = false) String keyword,
+                                      @RequestParam(required = false) Long modelId) {
+        LambdaQueryWrapper<MetricEntity> wrapper = new LambdaQueryWrapper<MetricEntity>()
+                .eq(metricType != null && !metricType.isBlank(), MetricEntity::getMetricType, metricType)
+                .eq(modelId != null, MetricEntity::getModelId, modelId)
+                .and(keyword != null && !keyword.isBlank(),
+                        w -> w.like(MetricEntity::getName, keyword).or().like(MetricEntity::getLabel, keyword))
+                .orderByAsc(MetricEntity::getName);
+        return R.ok(metricMapper.selectList(wrapper));
+    }
+
+    @GetMapping("/{id}")
+    public R<MetricEntity> detail(@PathVariable Long id) {
+        return R.ok(require(id));
+    }
+
+    @PostMapping
+    @Transactional
+    public R<Long> create(@RequestBody @Valid MetricSaveReq req) {
+        validate(req, null);
+        MetricEntity metric = new MetricEntity();
+        apply(metric, req);
+        metricMapper.insert(metric);
+        upsertEmbedding(metric);
+        return R.ok(metric.getId());
+    }
+
+    @PutMapping("/{id}")
+    @Transactional
+    public R<Void> update(@PathVariable Long id, @RequestBody @Valid MetricSaveReq req) {
+        MetricEntity metric = require(id);
+        validate(req, id);
+        if (req.getEnabled() != null && req.getEnabled() == 0) {
+            assertNotReferenced(metric.getName(), id, "停用");
+        }
+        apply(metric, req);
+        metricMapper.updateById(metric);
+        upsertEmbedding(metric);
+        return R.ok();
+    }
+
+    @DeleteMapping("/{id}")
+    @Transactional
+    public R<Void> delete(@PathVariable Long id) {
+        MetricEntity metric = require(id);
+        assertNotReferenced(metric.getName(), id, "删除");
+        metricMapper.deleteById(id);
+        embeddingService.delete(EmbedRefType.METRIC.name(), id);
+        return R.ok();
+    }
+
+    /** SQL 预览（不执行）：单指标默认查询。limit=0 表示不拼 LIMIT——预览只验证 SQL 形态，不截断结果 */
+    @PostMapping("/{id}/preview")
+    public R<java.util.Map<String, Object>> preview(@PathVariable Long id) {
+        MetricEntity metric = require(id);
+        MetricQueryEngine.QueryRequest request = new MetricQueryEngine.QueryRequest();
+        request.setMetrics(List.of(metric.getName()));
+        request.setLimit(0);
+        Long datasourceId = resolveDatasourceId(metric);
+        MetricQueryEngine.BuiltSql built = queryEngine.build(datasourceId, request);
+        return R.ok(java.util.Map.of(
+                "sql", built.sql(),
+                "params", built.params(),
+                "outputColumns", built.outputColumns()));
+    }
+
+    // ==================== 校验 ====================
+
+    private void validate(MetricSaveReq req, Long selfId) {
+        if (!SqlLiterals.isIdentifier(req.getName())) {
+            throw new BizException("指标名仅允许字母数字下划线");
+        }
+        if (!"SIMPLE".equals(req.getMetricType()) && !"RATIO".equals(req.getMetricType())
+                && !"DERIVED".equals(req.getMetricType())) {
+            throw new BizException("指标类型仅支持 SIMPLE/RATIO/DERIVED");
+        }
+        MetricEntity exists = metricMapper.selectOne(new LambdaQueryWrapper<MetricEntity>()
+                .eq(MetricEntity::getName, req.getName()).last("LIMIT 1"));
+        if (exists != null && !exists.getId().equals(selfId)) {
+            throw new BizException("指标名已存在: " + req.getName());
+        }
+        switch (req.getMetricType()) {
+            case "SIMPLE" -> {
+                if (req.getModelId() == null) {
+                    throw new BizException("SIMPLE 指标必须指定模型");
+                }
+                if (isBlank(req.getMeasureName())) {
+                    throw new BizException("SIMPLE 指标必须指定度量");
+                }
+                validateMetricFilters(req);
+            }
+            case "RATIO" -> {
+                MetricEntity numRef = isBlank(req.getNumeratorMeasure()) ? null : findMetric(req.getNumeratorMeasure());
+                MetricEntity denRef = isBlank(req.getDenominatorMeasure()) ? null : findMetric(req.getDenominatorMeasure());
+                if (numRef != null || denRef != null) {
+                    // 新语义：分子分母引用指标（dbt ratio 风格），模型非必填
+                    if (numRef == null || denRef == null) {
+                        throw new BizException("RATIO 分子/分母必须同时引用已存在的指标");
+                    }
+                    if (numRef.getEnabled() == null || numRef.getEnabled() != 1
+                            || denRef.getEnabled() == null || denRef.getEnabled() != 1) {
+                        throw new BizException("RATIO 引用的指标已停用: "
+                                + (numRef.getEnabled() != 1 ? numRef.getName() : denRef.getName()));
+                    }
+                    if (req.getNumeratorMeasure().equals(req.getDenominatorMeasure())) {
+                        throw new BizException("RATIO 指标分子分母不能相同");
+                    }
+                    validateSideFilters(req.getNumeratorFilters(), numRef, "分子");
+                    validateSideFilters(req.getDenominatorFilters(), denRef, "分母");
+                } else {
+                    // 旧语义（存量数据）：模型内度量 + 共享口径筛选
+                    if (req.getModelId() == null) {
+                        throw new BizException("RATIO 指标必须指定模型（旧版引用度量）");
+                    }
+                    if (isBlank(req.getNumeratorMeasure()) || isBlank(req.getDenominatorMeasure())) {
+                        throw new BizException("RATIO 指标必须指定分子与分母度量");
+                    }
+                    validateMetricFilters(req);
+                }
+            }
+            case "DERIVED" -> {
+                if (isBlank(req.getExpression())) {
+                    throw new BizException("DERIVED 指标必须填写表达式");
+                }
+                if (!isBlank(req.getMetricFilters())) {
+                    throw new BizException("DERIVED 指标不支持口径筛选，请在引用的底层指标上配置");
+                }
+                Set<String> refs = idents(req.getExpression());
+                if (refs.isEmpty()) {
+                    throw new BizException("DERIVED 表达式未引用任何指标");
+                }
+                for (String ref : refs) {
+                    MetricEntity target = metricMapper.selectOne(new LambdaQueryWrapper<MetricEntity>()
+                            .eq(MetricEntity::getName, ref).last("LIMIT 1"));
+                    if (target == null) {
+                        throw new BizException(404, "表达式引用的指标不存在: " + ref);
+                    }
+                    if (target.getEnabled() == null || target.getEnabled() != 1) {
+                        throw new BizException("表达式引用的指标已停用: " + ref);
+                    }
+                }
+                assertNoCycle(req.getName(), req.getExpression());
+            }
+            default -> {
+            }
+        }
+    }
+
+    /** 口径筛选器校验：JSON 数组、维度存在、op 白名单、value 必填、NONE 度量拒绝 */
+    private void validateMetricFilters(MetricSaveReq req) {
+        if (isBlank(req.getMetricFilters())) {
+            return;
+        }
+        JsonNode arr;
+        try {
+            arr = objectMapper.readTree(req.getMetricFilters());
+        } catch (Exception e) {
+            throw new BizException("口径筛选配置非法（需 JSON 数组）");
+        }
+        if (!arr.isArray()) {
+            throw new BizException("口径筛选配置必须是 JSON 数组");
+        }
+        for (JsonNode n : arr) {
+            String dim = n.path("dim").asText(null);
+            String op = n.path("op").asText(null);
+            String value = n.path("value").asText(null);
+            if (dim == null || dim.isBlank()) {
+                throw new BizException("口径筛选缺少 dim");
+            }
+            if (op == null || !op.toUpperCase().matches("=|!=|<>|>=|<=|>|<|LIKE|IN")) {
+                throw new BizException("口径筛选操作符非法: " + op);
+            }
+            if (value == null || value.isBlank()) {
+                throw new BizException("口径筛选缺少 value");
+            }
+            boolean exists = dimensionMapper.selectCount(new LambdaQueryWrapper<SmDimensionEntity>()
+                    .eq(SmDimensionEntity::getModelId, req.getModelId())
+                    .eq(SmDimensionEntity::getName, dim)) > 0;
+            if (!exists) {
+                throw new BizException(404, "口径筛选维度不存在: " + dim);
+            }
+        }
+    }
+
+    /** RATIO 侧口径筛选校验：维度必须属于被引用指标的模型 */
+    private void validateSideFilters(String json, MetricEntity refMetric, String side) {
+        if (isBlank(json)) {
+            return;
+        }
+        JsonNode arr;
+        try {
+            arr = objectMapper.readTree(json);
+        } catch (Exception e) {
+            throw new BizException(side + "口径筛选配置非法（需 JSON 数组）");
+        }
+        if (!arr.isArray()) {
+            throw new BizException(side + "口径筛选配置必须是 JSON 数组");
+        }
+        SemanticModelEntity model = modelMapper.selectById(refMetric.getModelId());
+        if (model == null) {
+            throw new BizException(404, "被引用指标 " + refMetric.getName() + " 的模型不存在");
+        }
+        for (JsonNode n : arr) {
+            String dim = n.path("dim").asText(null);
+            String op = n.path("op").asText(null);
+            String value = n.path("value").asText(null);
+            if (dim == null || dim.isBlank()) {
+                throw new BizException(side + "口径筛选缺少 dim");
+            }
+            if (op == null || !op.toUpperCase().matches("=|!=|<>|>=|<=|>|<|LIKE|IN")) {
+                throw new BizException(side + "口径筛选操作符非法: " + op);
+            }
+            if (value == null || value.isBlank()) {
+                throw new BizException(side + "口径筛选缺少 value");
+            }
+            boolean exists = dimensionMapper.selectCount(new LambdaQueryWrapper<SmDimensionEntity>()
+                    .eq(SmDimensionEntity::getModelId, model.getId())
+                    .eq(SmDimensionEntity::getName, dim)) > 0;
+            if (!exists) {
+                throw new BizException(404, side + "口径筛选维度不存在: " + dim);
+            }
+        }
+    }
+
+    private MetricEntity findMetric(String name) {
+        if (isBlank(name)) {
+            return null;
+        }
+        return metricMapper.selectOne(new LambdaQueryWrapper<MetricEntity>()
+                .eq(MetricEntity::getName, name.trim()).last("LIMIT 1"));
+    }
+
+    /** DERIVED 环检测：从表达式引用出发 DFS，回到自身即环 */
+    private void assertNoCycle(String name, String expression) {
+        Set<String> visited = new HashSet<>();
+        Deque<String> stack = new ArrayDeque<>(idents(expression));
+        while (!stack.isEmpty()) {
+            String current = stack.poll();
+            if (current.equals(name)) {
+                throw new BizException("指标循环引用: " + name);
+            }
+            if (!visited.add(current)) {
+                continue;
+            }
+            MetricEntity metric = metricMapper.selectOne(new LambdaQueryWrapper<MetricEntity>()
+                    .eq(MetricEntity::getName, current).last("LIMIT 1"));
+            if (metric == null) {
+                throw new BizException(404, "引用指标不存在: " + current);
+            }
+            if ("DERIVED".equals(metric.getMetricType()) && !isBlank(metric.getExpression())) {
+                stack.addAll(idents(metric.getExpression()));
+            }
+        }
+    }
+
+    /** 停用/删除前检查：是否被其它 DERIVED / RATIO 指标引用 */
+    private void assertNotReferenced(String name, Long selfId, String action) {
+        List<MetricEntity> derived = metricMapper.selectList(new LambdaQueryWrapper<MetricEntity>()
+                .eq(MetricEntity::getMetricType, "DERIVED"));
+        for (MetricEntity m : derived) {
+            if (m.getId().equals(selfId)) {
+                continue;
+            }
+            if (!isBlank(m.getExpression()) && idents(m.getExpression()).contains(name)) {
+                throw new BizException("指标 " + name + " 被 DERIVED 指标 " + m.getName() + " 引用，请先处理该指标再" + action);
+            }
+        }
+        List<MetricEntity> ratios = metricMapper.selectList(new LambdaQueryWrapper<MetricEntity>()
+                .eq(MetricEntity::getMetricType, "RATIO"));
+        for (MetricEntity m : ratios) {
+            if (m.getId().equals(selfId)) {
+                continue;
+            }
+            if (name.equals(m.getNumeratorMeasure()) || name.equals(m.getDenominatorMeasure())) {
+                throw new BizException("指标 " + name + " 被 RATIO 指标 " + m.getName()
+                        + " 的分子/分母引用，请先处理该指标再" + action);
+            }
+        }
+    }
+
+    /** 提取表达式中的标识符（指标引用名） */
+    private Set<String> idents(String expression) {
+        Set<String> out = new HashSet<>();
+        int i = 0;
+        while (i < expression.length()) {
+            char c = expression.charAt(i);
+            if (Character.isLetter(c) || c == '_') {
+                int j = i;
+                while (j < expression.length() && (Character.isLetterOrDigit(expression.charAt(j))
+                        || expression.charAt(j) == '_')) {
+                    j++;
+                }
+                out.add(expression.substring(i, j));
+                i = j;
+            } else {
+                i++;
+            }
+        }
+        return out;
+    }
+
+    private void apply(MetricEntity metric, MetricSaveReq req) {
+        metric.setName(req.getName());
+        metric.setLabel(req.getLabel());
+        metric.setDescription(req.getDescription());
+        metric.setMetricType(req.getMetricType());
+        if ("DERIVED".equals(req.getMetricType())) {
+            metric.setModelId(null);
+            metric.setMeasureName(null);
+            metric.setNumeratorMeasure(null);
+            metric.setDenominatorMeasure(null);
+        } else {
+            metric.setModelId(req.getModelId());
+            if ("SIMPLE".equals(req.getMetricType())) {
+                metric.setMeasureName(req.getMeasureName());
+                metric.setNumeratorMeasure(null);
+                metric.setDenominatorMeasure(null);
+            } else {
+                metric.setMeasureName(null);
+                metric.setNumeratorMeasure(req.getNumeratorMeasure());
+                metric.setDenominatorMeasure(req.getDenominatorMeasure());
+            }
+            metric.setExpression(null);
+        }
+        if ("DERIVED".equals(req.getMetricType())) {
+            metric.setExpression(req.getExpression());
+            List<String> refs = new ArrayList<>(idents(req.getExpression()));
+            refs.sort(String::compareTo);
+            metric.setRefMetricNames(String.join(",", refs));
+        } else {
+            metric.setRefMetricNames(null);
+        }
+        metric.setOwner(req.getOwner());
+        metric.setTags(req.getTags());
+        metric.setMetricFilters(isBlank(req.getMetricFilters()) ? null : req.getMetricFilters().trim());
+        metric.setNumeratorFilters(isBlank(req.getNumeratorFilters()) ? null : req.getNumeratorFilters().trim());
+        metric.setDenominatorFilters(isBlank(req.getDenominatorFilters()) ? null : req.getDenominatorFilters().trim());
+        metric.setEnabled(req.getEnabled() == null ? 1 : req.getEnabled());
+        if (metric.getVersion() == null) {
+            metric.setVersion(1);
+        }
+    }
+
+    /** 指标 → 数据源（SIMPLE/RATIO 取模型；新版 RATIO 取分子引用指标的模型；DERIVED 取首个引用指标的模型数据源） */
+    private Long resolveDatasourceId(MetricEntity metric) {
+        if ("RATIO".equals(metric.getMetricType())) {
+            MetricEntity numRef = findMetric(metric.getNumeratorMeasure());
+            if (numRef != null && numRef.getModelId() != null) {
+                SemanticModelEntity model = modelMapper.selectById(numRef.getModelId());
+                if (model != null) {
+                    return model.getDatasourceId();
+                }
+            }
+        }
+        if (metric.getModelId() != null) {
+            SemanticModelEntity model = modelMapper.selectById(metric.getModelId());
+            if (model == null) {
+                throw new BizException(404, "模型不存在: " + metric.getModelId());
+            }
+            return model.getDatasourceId();
+        }
+        Set<String> refs = idents(metric.getExpression() == null ? "" : metric.getExpression());
+        for (String ref : refs) {
+            MetricEntity target = metricMapper.selectOne(new LambdaQueryWrapper<MetricEntity>()
+                    .eq(MetricEntity::getName, ref).last("LIMIT 1"));
+            if (target != null && target.getModelId() != null) {
+                SemanticModelEntity model = modelMapper.selectById(target.getModelId());
+                if (model != null) {
+                    return model.getDatasourceId();
+                }
+            }
+        }
+        throw new BizException("无法确定指标 " + metric.getName() + " 所属数据源");
+    }
+
+    /** 指标向量化（问数召回） */
+    private void upsertEmbedding(MetricEntity metric) {
+        try {
+            Long datasourceId = resolveDatasourceId(metric);
+            String definition = switch (metric.getMetricType()) {
+                case "SIMPLE" -> metric.getMeasureName();
+                case "RATIO" -> metric.getNumeratorMeasure() + " / " + metric.getDenominatorMeasure();
+                default -> metric.getExpression();
+            };
+            String content = "[METRIC] " + metric.getName() + "（" + metric.getLabel() + "）"
+                    + (metric.getDescription() == null ? "" : "，" + metric.getDescription())
+                    + " = " + definition
+                    + filterSummary(metric.getMetricFilters())
+                    + filterSummary(metric.getNumeratorFilters(), "（分子筛选:")
+                    + filterSummary(metric.getDenominatorFilters(), "（分母筛选:")
+                    + (metric.getTags() == null ? "" : "，" + metric.getTags());
+            embeddingService.upsert(EmbedRefType.METRIC.name(), metric.getId(), datasourceId, content);
+        } catch (Exception e) {
+            log.warn("指标向量化失败（不阻断保存）: metricId={}, error={}", metric.getId(), e.getMessage());
+        }
+    }
+
+    /** 口径筛选的可读摘要（入向量描述，提高"退款GMV"类问题召回准确度） */
+    private String filterSummary(String metricFilters) {
+        return filterSummary(metricFilters, "（口径筛选:");
+    }
+
+    private String filterSummary(String metricFilters, String prefix) {
+        if (isBlank(metricFilters)) {
+            return "";
+        }
+        try {
+            StringBuilder sb = new StringBuilder();
+            for (JsonNode n : objectMapper.readTree(metricFilters)) {
+                sb.append("，").append(n.path("dim").asText()).append(" ")
+                        .append(n.path("op").asText()).append(" ").append(n.path("value").asText());
+            }
+            if (sb.length() == 0) {
+                return "";
+            }
+            return prefix + sb.substring(1) + "）";
+        } catch (Exception ignore) {
+            // 解析失败退化为原文
+            return "，筛选: " + metricFilters;
+        }
+    }
+
+    private MetricEntity require(Long id) {
+        MetricEntity metric = metricMapper.selectById(id);
+        if (metric == null) {
+            throw new BizException(404, "指标不存在");
+        }
+        return metric;
+    }
+
+    private static boolean isBlank(String s) {
+        return s == null || s.isBlank();
+    }
+}
