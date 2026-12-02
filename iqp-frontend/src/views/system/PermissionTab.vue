@@ -25,11 +25,11 @@
       </DataTable>
 
       <!-- 列权限 -->
-      <h4 class="section-title">列级权限（MASK 脱敏 / DENY 隐藏）</h4>
+      <h4 class="section-title">列级权限（脱敏展示 / 直接隐藏）</h4>
       <AppButton type="primary" :disabled="!datasourceId" @click="openColumnCreate">新建列权限</AppButton>
       <DataTable :data="columnRules" :columns="columnColumns" :actions-width="130" class="section-table">
         <template #cell-action="{ row }">
-          <StatusTag :type="row.action === 'DENY' ? 'danger' : 'warning'" :text="row.action" />
+          <StatusTag :type="row.action === 'DENY' ? 'danger' : 'warning'" :text="row.action === 'DENY' ? '隐藏' : '脱敏'" />
         </template>
         <template #cell-bind="{ row }">{{ bindText(row) }}</template>
         <template #cell-enabled="{ row }">
@@ -109,8 +109,8 @@
         </el-form-item>
         <el-form-item label="动作" required>
           <el-radio-group v-model="columnForm.action">
-            <el-radio-button value="MASK">MASK 脱敏</el-radio-button>
-            <el-radio-button value="DENY">DENY 隐藏</el-radio-button>
+            <el-radio-button value="MASK">脱敏展示</el-radio-button>
+            <el-radio-button value="DENY">直接隐藏</el-radio-button>
           </el-radio-group>
         </el-form-item>
         <el-form-item label="绑定">
@@ -124,7 +124,7 @@
 <script setup>
 import { ref, reactive, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
-import FilterTreeEditor from '@/components/FilterTreeEditor.vue'
+import FilterTreeEditor from '@/components/business/FilterTreeEditor.vue'
 import {
   listRowPermissions, createRowPermission, updateRowPermission,
   deleteRowPermission, toggleRowPermission, testRowFilter,
@@ -135,11 +135,11 @@ import {
 import { useDataSources } from '@/composables/useDataSources'
 import { useUsersAndRoles } from '@/composables/useUsersAndRoles'
 import { confirmDelete } from '@/utils/confirm'
-import AdminCard from '@/components/AdminCard.vue'
-import FormDialog from '@/components/FormDialog.vue'
-import DataSourceSelect from '@/components/DataSourceSelect.vue'
-import BindingSelects from '@/components/BindingSelects.vue'
-import CodeBlock from '@/components/CodeBlock.vue'
+import AdminCard from '@/components/common/AdminCard.vue'
+import FormDialog from '@/components/common/FormDialog.vue'
+import DataSourceSelect from '@/components/business/DataSourceSelect.vue'
+import BindingSelects from '@/components/business/BindingSelects.vue'
+import CodeBlock from '@/components/common/CodeBlock.vue'
 import { AppButton, AppInput, DataTable, TableAction, StatusTag, FilterBar } from '@/components/base'
 
 const { dataSources, ensureLoaded: loadDataSources, nameOf: dsName } = useDataSources()
@@ -150,27 +150,27 @@ const columnRules = ref([])
 const bindings = ref([])
 
 const rowColumns = [
-  { prop: 'id', label: 'ID', width: 60 },
+  { prop: 'id', label: '编号', width: 60 },
   { prop: 'ruleName', label: '规则名', minWidth: 140 },
   { key: 'filterTree', label: '过滤条件', minWidth: 260, slot: 'filterTree', showOverflowTooltip: true },
-  { key: 'bind', label: '绑定', width: 150, slot: 'bind' },
+  { key: 'bind', label: '绑定', minWidth: 150, slot: 'bind', showOverflowTooltip: true },
   { key: 'enabled', label: '状态', width: 80, slot: 'enabled' }
 ]
 
 const columnColumns = [
-  { prop: 'id', label: 'ID', width: 60 },
+  { prop: 'id', label: '编号', width: 60 },
   { prop: 'tableName', label: '表名', minWidth: 140 },
   { prop: 'columnName', label: '列名', minWidth: 120 },
   { key: 'action', label: '动作', width: 100, slot: 'action' },
-  { key: 'bind', label: '绑定', width: 150, slot: 'bind' },
+  { key: 'bind', label: '绑定', minWidth: 150, slot: 'bind', showOverflowTooltip: true },
   { key: 'enabled', label: '状态', width: 80, slot: 'enabled' }
 ]
 
 const bindingColumns = [
-  { prop: 'id', label: 'ID', width: 60 },
+  { prop: 'id', label: '编号', width: 60 },
   { key: 'bindType', label: '绑定类型', width: 100, slot: 'bindType' },
-  { key: 'bindObject', label: '绑定对象', minWidth: 160, slot: 'bindObject' },
-  { key: 'datasource', label: '数据源', minWidth: 160, slot: 'datasource' }
+  { key: 'bindObject', label: '绑定对象', minWidth: 160, slot: 'bindObject', showOverflowTooltip: true },
+  { key: 'datasource', label: '数据源', minWidth: 160, slot: 'datasource', showOverflowTooltip: true }
 ]
 
 const bindingDialog = ref(false)

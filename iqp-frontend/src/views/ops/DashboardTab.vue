@@ -1,6 +1,6 @@
 <template>
   <div>
-    <AdminCard title="运营看板" note="基于 query_log 与 feedback 的赞踩比、查询量趋势、通道与数据源分布">
+    <AdminCard title="运营看板" note="基于查询日志与用户反馈的赞踩比、查询量趋势、通道与数据源分布">
       <template #actions>
         <el-radio-group v-model="days" size="small" @change="load">
           <el-radio-button :value="7">近 7 天</el-radio-button>
@@ -27,7 +27,7 @@
           <div class="stat-label">赞踩比</div>
         </div>
         <div class="stat-card">
-          <div class="stat-value">{{ Math.round(data.avgElapsedMs || 0) }}ms</div>
+          <div class="stat-value">{{ Math.round(data.avgElapsedMs || 0) }} 毫秒</div>
           <div class="stat-label">平均耗时</div>
         </div>
       </div>
@@ -56,7 +56,8 @@ import { ref, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { ElMessage } from 'element-plus'
 import * as echarts from 'echarts'
 import { getDashboard } from '@/api'
-import AdminCard from '@/components/AdminCard.vue'
+import { CHANNEL_LABELS, labelOf } from '@/utils/labels'
+import AdminCard from '@/components/common/AdminCard.vue'
 import { AppButton } from '@/components/base'
 
 const days = ref(7)
@@ -103,7 +104,7 @@ function renderChannel() {
     legend: { bottom: 0 },
     series: [{
       type: 'pie', radius: ['40%', '70%'],
-      data: dist.map(d => ({ name: d.channel, value: d.cnt }))
+      data: dist.map(d => ({ name: labelOf(CHANNEL_LABELS, d.channel, d.channel), value: d.cnt }))
     }]
   })
 }

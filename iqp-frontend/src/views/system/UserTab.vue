@@ -6,7 +6,7 @@
         <el-button type="primary" size="small" @click="openDialog()">＋ 新建用户</el-button>
       </template>
       <el-table :data="list" border>
-        <el-table-column prop="id" label="ID" width="64" align="center" />
+        <el-table-column prop="id" label="编号" width="64" align="center" />
         <el-table-column prop="username" label="用户名" min-width="110" />
         <el-table-column prop="nickname" label="昵称" min-width="110" />
         <el-table-column label="角色" min-width="150">
@@ -24,14 +24,16 @@
           </template>
         </el-table-column>
         <el-table-column prop="createdAt" label="创建时间" width="170" />
-        <el-table-column label="操作" width="300" align="center">
+        <el-table-column label="操作" min-width="230" align="center">
           <template #default="{ row }">
-            <el-button link type="primary" size="small" @click="openRoles(row)">分配角色</el-button>
-            <el-button link type="primary" size="small" @click="openDialog(row)">编辑</el-button>
-            <el-button link type="warning" size="small" @click="resetPwd(row)">重置密码</el-button>
-            <el-button link :type="row.status === 1 ? 'danger' : 'success'" size="small" @click="toggle(row)">
-              {{ row.status === 1 ? '禁用' : '启用' }}
-            </el-button>
+            <div class="table-actions">
+              <el-button link type="primary" size="small" @click="openRoles(row)">分配角色</el-button>
+              <el-button link type="primary" size="small" @click="openDialog(row)">编辑</el-button>
+              <el-button link type="warning" size="small" @click="resetPwd(row)">重置密码</el-button>
+              <el-button link :type="row.status === 1 ? 'danger' : 'success'" size="small" @click="toggle(row)">
+                {{ row.status === 1 ? '禁用' : '启用' }}
+              </el-button>
+            </div>
           </template>
         </el-table-column>
       </el-table>
@@ -74,8 +76,8 @@ import {
   listUsers, createUser, updateUser, updateUserStatus, resetUserPassword, assignUserRoles,
   listRoles
 } from '@/api'
-import AdminCard from '@/components/AdminCard.vue'
-import FormDialog from '@/components/FormDialog.vue'
+import AdminCard from '@/components/common/AdminCard.vue'
+import FormDialog from '@/components/common/FormDialog.vue'
 
 const list = ref([])
 const roles = ref([])

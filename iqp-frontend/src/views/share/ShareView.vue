@@ -38,8 +38,8 @@ import { ref, computed, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
 import { readShare } from '@/api'
 import { buildChartOption } from '@/utils/chartOption'
-import ChartView from '@/components/ChartView.vue'
-import ResultTable from '@/components/ResultTable.vue'
+import ChartView from '@/components/business/ChartView.vue'
+import ResultTable from '@/components/business/ResultTable.vue'
 
 const route = useRoute()
 const data = ref(null)

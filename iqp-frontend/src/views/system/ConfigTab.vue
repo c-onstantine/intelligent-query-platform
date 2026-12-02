@@ -31,7 +31,7 @@
 import { ref, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { listConfigs, updateConfig } from '@/api'
-import AdminCard from '@/components/AdminCard.vue'
+import AdminCard from '@/components/common/AdminCard.vue'
 import { AppButton, AppInput, DataTable } from '@/components/base'
 
 const list = ref([])
@@ -41,8 +41,8 @@ const saving = ref(false)
 
 const columns = [
   { prop: 'configKey', label: '配置项', minWidth: 220 },
-  { key: 'value', label: '值', width: 240, slot: 'value' },
-  { prop: 'description', label: '说明', minWidth: 200 }
+  { key: 'value', label: '值', minWidth: 240, slot: 'value', showOverflowTooltip: true },
+  { prop: 'description', label: '说明', minWidth: 200, showOverflowTooltip: true }
 ]
 
 onMounted(load)

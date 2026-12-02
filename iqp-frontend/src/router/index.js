@@ -3,15 +3,15 @@ import { useUserStore } from '@/store/user'
 import { useMenuStore } from '@/store/menu'
 
 const routes = [
-  { path: '/login', name: 'Login', component: () => import('@/views/Login.vue'), meta: { public: true } },
+  { path: '/login', name: 'Login', component: () => import('@/views/auth/Login.vue'), meta: { public: true } },
   {
     path: '/share/:token',
     name: 'Share',
-    component: () => import('@/views/ShareView.vue'),
+    component: () => import('@/views/share/ShareView.vue'),
     meta: { public: true }
   },
   { path: '/', redirect: '/chat' },
-  { path: '/chat', name: 'Chat', component: () => import('@/views/Chat.vue') },
+  { path: '/chat', name: 'Chat', component: () => import('@/views/chat/Chat.vue') },
   {
     path: '/data',
     component: () => import('@/layouts/DomainLayout.vue'),
@@ -48,7 +48,7 @@ const routes = [
       { path: 'log', component: () => import('@/views/ops/LlmLogTab.vue') }
     ]
   },
-  { path: '/admin', name: 'AdminRedirect', component: () => import('@/views/Chat.vue') }
+  { path: '/admin', name: 'AdminRedirect', component: () => import('@/views/chat/Chat.vue') }
 ]
 
 const router = createRouter({

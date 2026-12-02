@@ -58,9 +58,9 @@ import {
 } from '@/api'
 import { useDataSources } from '@/composables/useDataSources'
 import { confirmDelete } from '@/utils/confirm'
-import AdminCard from '@/components/AdminCard.vue'
-import FormDialog from '@/components/FormDialog.vue'
-import DataSourceSelect from '@/components/DataSourceSelect.vue'
+import AdminCard from '@/components/common/AdminCard.vue'
+import FormDialog from '@/components/common/FormDialog.vue'
+import DataSourceSelect from '@/components/business/DataSourceSelect.vue'
 import { AppButton, AppInput, DataTable, StatusTag, FilterBar } from '@/components/base'
 
 const { nameOf: dsName } = useDataSources()
@@ -72,9 +72,9 @@ const saving = ref(false)
 const form = reactive({ datasourceId: null, mainWord: '', synonyms: '', description: '' })
 
 const columns = [
-  { prop: 'id', label: 'ID', width: 60 },
+  { prop: 'id', label: '编号', width: 60 },
   { prop: 'mainWord', label: '主术语', width: 140 },
-  { key: 'synonyms', label: '同义词', minWidth: 180, slot: 'synonyms' },
+  { key: 'synonyms', label: '同义词', minWidth: 180, slot: 'synonyms', showOverflowTooltip: true },
   { prop: 'description', label: '口径说明', minWidth: 220, showOverflowTooltip: true },
   { key: 'scope', label: '作用域', width: 140, slot: 'scope' },
   { key: 'enabled', label: '状态', width: 80, slot: 'enabled' }

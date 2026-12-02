@@ -53,8 +53,10 @@ export const createConversation = (datasourceId) =>
   http.post('/chat/conversations', null, { params: { datasourceId } })
 export const listConversations = () => http.get('/chat/conversations')
 export const deleteConversation = (id) => http.delete(`/chat/conversations/${id}`)
+export const renameConversation = (id, title) => http.put(`/chat/conversations/${id}/title`, { title })
+export const batchDeleteConversations = (ids) => http.delete('/chat/conversations/batch', { data: { ids } })
 export const askQuestion = (conversationId, data) =>
-  http.post(`/chat/conversations/${conversationId}/messages`, data)
+  http.post(`/chat/conversations/${conversationId}/messages`, data, { timeout: 120000 })
 export const listMessages = (conversationId) => http.get(`/chat/conversations/${conversationId}/messages`)
 export const askNew = (data) => http.post('/chat/ask', data)
 

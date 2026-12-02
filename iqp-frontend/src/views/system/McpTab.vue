@@ -2,7 +2,7 @@
   <div>
     <AdminCard title="MCP 对接">
       <template #actions>
-        <AppButton type="primary" @click="openCreate">新建 API Key</AppButton>
+        <AppButton type="primary" @click="openCreate">新建密钥</AppButton>
         <AppButton @click="load">刷新</AppButton>
       </template>
       <DataTable :data="list" :columns="columns" :actions-width="160">
@@ -20,21 +20,21 @@
         </template>
       </DataTable>
       <template #hint>
-        MCP 查询以 Key 绑定用户的行列权限执行；明文 Key 仅创建时展示一次，平台只存 SHA-256。
+        MCP 查询以密钥绑定用户的行列权限执行；明文密钥仅创建时展示一次，平台只存 SHA-256。
       </template>
     </AdminCard>
 
     <AdminCard title="接入说明">
       <div class="docs">
-        <p><b>Endpoint</b>：<code>POST /api/v1/mcp</code>（Header：<code>X-API-Key: 你的Key</code>）</p>
+        <p><b>接口地址</b>：<code>POST /api/v1/mcp</code>（请求头：<code>X-API-Key: 你的密钥</code>）</p>
         <p>支持 JSON-RPC 2.0 方法：<code>initialize</code>、<code>tools/list</code>、<code>tools/call</code></p>
         <p>工具：<code>iqp_query</code>（问数，走完整链路：意图 → 双通道路由 → 权限 → 总结）、<code>iqp_list_metrics</code>（指标目录）</p>
         <CodeBlock copyable :code="CURL_SAMPLE" />
-        <p>Dify / n8n / Cursor 等外部 Agent：以自定义工具方式接入上述 endpoint，鉴权用 Header 传 Key。</p>
+        <p>Dify / n8n / Cursor 等外部智能体：以自定义工具方式接入上述接口地址，鉴权用请求头传密钥。</p>
       </div>
     </AdminCard>
 
-    <FormDialog v-model="dialog" title="新建 API Key" width="480px" :loading="saving" confirm-text="创建" @confirm="save">
+    <FormDialog v-model="dialog" title="新建密钥" width="480px" :loading="saving" confirm-text="创建" @confirm="save">
       <el-form label-width="90px">
         <el-form-item label="名称" required>
           <AppInput v-model="form.name" placeholder="用途备注，如：Dify 集成" maxlength="128" />
@@ -46,7 +46,7 @@
       </el-form>
     </FormDialog>
 
-    <FormDialog v-model="keyDialog" title="API Key 创建成功" width="520px">
+    <FormDialog v-model="keyDialog" title="密钥创建成功" width="520px">
       <div class="error-note mb8">请立即复制保存，明文仅此一次展示：</div>
       <AppInput :model-value="createdKey" readonly class="mono">
         <template #append>
@@ -66,9 +66,9 @@ import { ElMessage } from 'element-plus'
 import { listApiKeys, createApiKey, revokeApiKey, deleteApiKey } from '@/api'
 import { useUsersAndRoles } from '@/composables/useUsersAndRoles'
 import { confirmAction, confirmDelete } from '@/utils/confirm'
-import AdminCard from '@/components/AdminCard.vue'
-import FormDialog from '@/components/FormDialog.vue'
-import CodeBlock from '@/components/CodeBlock.vue'
+import AdminCard from '@/components/common/AdminCard.vue'
+import FormDialog from '@/components/common/FormDialog.vue'
+import CodeBlock from '@/components/common/CodeBlock.vue'
 import { AppButton, AppInput, AppSelect, DataTable, TableAction, StatusTag } from '@/components/base'
 
 const CURL_SAMPLE = `curl -X POST /api/v1/mcp \\
@@ -90,12 +90,12 @@ const createdKey = ref('')
 const form = reactive({ name: '', userId: null })
 
 const columns = [
-  { prop: 'id', label: 'ID', width: 60 },
+  { prop: 'id', label: '编号', width: 60 },
   { prop: 'name', label: '名称', minWidth: 140 },
-  { key: 'keyPrefix', label: 'Key 前缀', width: 120, slot: 'keyPrefix' },
-  { key: 'user', label: '绑定用户', width: 120, slot: 'user' },
+  { key: 'keyPrefix', label: '密钥前缀', width: 120, slot: 'keyPrefix' },
+  { key: 'user', label: '绑定用户', minWidth: 120, slot: 'user', showOverflowTooltip: true },
   { key: 'status', label: '状态', width: 100, slot: 'status' },
-  { key: 'lastUsedAt', label: '最近使用', minWidth: 160, slot: 'lastUsedAt' }
+  { key: 'lastUsedAt', label: '最近使用', minWidth: 160, slot: 'lastUsedAt', showOverflowTooltip: true }
 ]
 
 const userOptions = computed(() =>

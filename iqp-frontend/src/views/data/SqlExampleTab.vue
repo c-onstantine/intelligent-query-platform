@@ -30,7 +30,7 @@
         </template>
       </DataTable>
       <template #hint>
-        NL2SQL few-shot 素材：字面关键词命中优先注入，向量相似兜底（阈值 0.75）。GOLDEN 评测案例可在「评测案例」页一键转入。
+        自由问数少量示例素材：字面关键词命中优先注入，向量相似兜底（阈值 0.75）。标准答案评测案例可在「评测案例」页一键转入。
       </template>
     </AdminCard>
 
@@ -65,9 +65,9 @@ import {
 } from '@/api'
 import { useDataSources } from '@/composables/useDataSources'
 import { confirmDelete } from '@/utils/confirm'
-import AdminCard from '@/components/AdminCard.vue'
-import FormDialog from '@/components/FormDialog.vue'
-import DataSourceSelect from '@/components/DataSourceSelect.vue'
+import AdminCard from '@/components/common/AdminCard.vue'
+import FormDialog from '@/components/common/FormDialog.vue'
+import DataSourceSelect from '@/components/business/DataSourceSelect.vue'
 import { AppButton, AppInput, DataTable, StatusTag, FilterBar } from '@/components/base'
 
 const { nameOf: dsName } = useDataSources()
@@ -79,9 +79,9 @@ const saving = ref(false)
 const form = reactive({ datasourceId: null, question: '', sqlText: '', priority: 0 })
 
 const columns = [
-  { prop: 'id', label: 'ID', width: 60 },
+  { prop: 'id', label: '编号', width: 60 },
   { key: 'question', label: '问题', minWidth: 220, slot: 'question', showOverflowTooltip: true },
-  { key: 'sql', label: 'SQL', minWidth: 260, slot: 'sql', showOverflowTooltip: true },
+  { key: 'sql', label: 'SQL 语句', minWidth: 260, slot: 'sql', showOverflowTooltip: true },
   { key: 'datasource', label: '数据源', width: 140, slot: 'datasource' },
   { prop: 'priority', label: '优先级', width: 80 },
   { key: 'source', label: '来源', width: 100, slot: 'source' },

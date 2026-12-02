@@ -47,8 +47,8 @@ import {
   listWorkspaceMembers, addWorkspaceMembers, removeWorkspaceMember, listUsersAndRoles
 } from '@/api'
 import { confirmDelete } from '@/utils/confirm'
-import AdminCard from '@/components/AdminCard.vue'
-import FormDialog from '@/components/FormDialog.vue'
+import AdminCard from '@/components/common/AdminCard.vue'
+import FormDialog from '@/components/common/FormDialog.vue'
 import { AppButton, AppInput, DataTable, TableAction } from '@/components/base'
 
 const list = ref([])
@@ -62,14 +62,14 @@ const members = ref([])
 const addUserIds = ref([])
 
 const columns = [
-  { prop: 'id', label: 'ID', width: 64, align: 'center' },
+  { prop: 'id', label: '编号', width: 64, align: 'center' },
   { prop: 'name', label: '名称', minWidth: 140 },
   { prop: 'code', label: '编码', minWidth: 110 },
   { prop: 'description', label: '说明', minWidth: 180, showOverflowTooltip: true }
 ]
 
 const memberColumns = [
-  { prop: 'userId', label: 'ID', width: 64, align: 'center' },
+  { prop: 'userId', label: '用户编号', width: 80, align: 'center' },
   { prop: 'username', label: '用户名', minWidth: 110 },
   { prop: 'nickname', label: '昵称', minWidth: 110 },
   { prop: 'department', label: '部门', minWidth: 100 }

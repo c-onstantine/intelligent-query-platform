@@ -437,12 +437,27 @@ a {
   justify-content: flex-end;
 }
 
-/* 表格操作列：紧凑、等距 */
+/* 表格操作列：紧凑、等距；按钮不换行、不被截断 */
 .table-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
-  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+
+/* Element Plus 默认给相邻按钮加 12px 左边距，这里统一交给 gap 控制 */
+.table-actions .el-button + .el-button {
+  margin-left: 0;
+}
+
+.table-actions--left {
+  justify-content: flex-start;
+}
+
+.table-actions--right {
+  justify-content: flex-end;
 }
 
 /* 表格式的编辑区块（维度 / 度量 / 关联） */
@@ -587,6 +602,14 @@ a {
   white-space: nowrap;
   padding-left: 8px;
   padding-right: 8px;
+}
+
+/* DataTable slot 文本列：单行省略，悬浮查看全文 */
+.el-table .cell .dt-slot-content.dt-slot-ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
 }
 
 .el-table th.el-table__cell {

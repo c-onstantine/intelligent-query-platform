@@ -4,8 +4,8 @@
     <template v-if="node.type === 'group'">
       <div class="group-head">
         <el-radio-group v-model="node.logic" size="small">
-          <el-radio-button value="AND">AND</el-radio-button>
-          <el-radio-button value="OR">OR</el-radio-button>
+          <el-radio-button value="AND">且</el-radio-button>
+          <el-radio-button value="OR">或</el-radio-button>
         </el-radio-group>
         <span class="group-actions">
           <AppButton link type="primary" @click="addCondition">+ 条件</AppButton>

@@ -37,7 +37,7 @@
 
       <DataTable :data="filteredList" :columns="columns" :actions-width="270">
         <template #cell-dbType="{ row }">
-          <StatusTag :type="isPgLike(row.dbType) ? 'success' : 'primary'" :text="row.dbType" />
+          <StatusTag :type="isPgLike(row.dbType) ? 'success' : 'primary'" :text="dbTypeLabel(row.dbType)" />
         </template>
         <template #cell-connection="{ row }">
           <span class="mono">{{ row.host }}:{{ row.port }}/{{ row.databaseName }}</span>
@@ -54,7 +54,7 @@
         <template #actions="{ row }">
           <TableAction @click="test(row)">测试</TableAction>
           <TableAction type="success" @click="sync(row)">同步</TableAction>
-          <TableAction type="warning" @click="openExcel(row)">Excel</TableAction>
+          <TableAction type="warning" @click="openExcel(row)">导入 Excel</TableAction>
           <TableAction @click="openDialog(row)">编辑</TableAction>
           <TableAction type="danger" @click="remove(row)">删除</TableAction>
         </template>
@@ -65,7 +65,7 @@
       <el-form ref="formRef" :model="form" :rules="rules" label-width="100px">
         <el-form-item label="名称" prop="name"><AppInput v-model="form.name" /></el-form-item>
         <el-form-item prop="dbType">
-          <template #label>数据库类型<FieldTip content="MySQL协议系（MYSQL/MARIADB/TIDB/OCEANBASE/DORIS/STARROCKS）或 PostgreSQL协议系（POSTGRES/GAUSSDB/KINGBASE）。决定连接串格式和元数据查询方式" /></template>
+          <template #label>数据库类型<FieldTip content="MySQL 协议系（MySQL、MariaDB、TiDB、OceanBase、Doris、StarRocks）或 PostgreSQL 协议系（PostgreSQL、GaussDB、KingbaseES）。决定连接串格式和元数据查询方式" /></template>
           <AppSelect v-model="form.dbType" :options="dbTypeOptions" width="100%" :clearable="false" />
         </el-form-item>
         <el-form-item label="主机" prop="host">
@@ -127,8 +127,8 @@ import {
 } from '@/api'
 import { useDataSources } from '@/composables/useDataSources'
 import { confirmDelete } from '@/utils/confirm'
-import AdminCard from '@/components/AdminCard.vue'
-import FormDialog from '@/components/FormDialog.vue'
+import AdminCard from '@/components/common/AdminCard.vue'
+import FormDialog from '@/components/common/FormDialog.vue'
 import { AppButton, AppInput, AppSelect, DataTable, TableAction, StatusTag, FilterBar, FieldTip } from '@/components/base'
 
 const DB_TYPES = {
@@ -156,6 +156,7 @@ const dbTypeOptions = [
 ]
 
 const isPgLike = (type) => ['POSTGRES', 'GAUSSDB', 'KINGBASE'].includes(type)
+const dbTypeLabel = (type) => (dbTypeFilterOptions.find(o => o.value === type) || {}).label || type
 
 // 本地查询列表（带条件），全局单例 useDataSources 仅供其它页面下拉同步
 const list = ref([])
@@ -190,12 +191,12 @@ async function reset() {
 }
 
 const columns = [
-  { prop: 'id', label: 'ID', width: 64, align: 'center' },
+  { prop: 'id', label: '编号', width: 64, align: 'center' },
   { prop: 'name', label: '名称', minWidth: 150, showOverflowTooltip: true },
   { key: 'dbType', label: '类型', width: 130, align: 'center', slot: 'dbType' },
   { key: 'connection', label: '连接', minWidth: 210, slot: 'connection', showOverflowTooltip: true },
   { prop: 'username', label: '用户名', minWidth: 110, showOverflowTooltip: true },
-  { key: 'workspace', label: '工作空间', width: 120, align: 'center', slot: 'workspace' },
+  { key: 'workspace', label: '工作空间', minWidth: 120, align: 'center', slot: 'workspace', showOverflowTooltip: true },
   { key: 'status', label: '状态', width: 90, align: 'center', slot: 'status' },
   { key: 'lastSync', label: '最近同步', width: 170, align: 'center', slot: 'lastSync' }
 ]

@@ -9,13 +9,37 @@
       <div class="sidebar-section sidebar-convs">
         <div class="sidebar-head">
           <span class="sidebar-label sidebar-label-flush">会话</span>
-          <AppButton link type="primary" @click="newConversation">＋ 新对话</AppButton>
+          <div class="sidebar-actions">
+            <AppButton v-if="!batchMode" link type="primary" @click="newConversation">＋ 新对话</AppButton>
+            <AppButton v-if="!batchMode" link size="small" @click="batchMode = true">管理</AppButton>
+            <template v-else>
+              <AppButton link size="small" @click="batchMode = false">取消</AppButton>
+              <AppButton link type="danger" size="small" :disabled="!selectedConvs.length" @click="doBatchDelete">删除选中({{ selectedConvs.length }})</AppButton>
+            </template>
+          </div>
         </div>
         <div class="conv-list">
-          <div v-for="c in conversations" :key="c.id" class="conv-item"
-               :class="{ active: c.id === activeConvId }" @click="openConversation(c.id)">
-            <span class="conv-title">{{ c.title || '新对话' }}</span>
-            <el-icon class="conv-del" @click.stop="delConversation(c.id)"><Delete /></el-icon>
+          <div v-for="c in conversations" :key="c.id"
+               class="conv-item"
+               :class="{
+                 active: c.id === activeConvId && !batchMode,
+                 selected: selectedConvs.includes(c.id)
+               }"
+               @click="batchMode ? toggleSelectConv(c.id) : openConversation(c.id)"
+               @dblclick="!batchMode && startRename(c)">
+            <el-checkbox v-if="batchMode" :model-value="selectedConvs.includes(c.id)"
+                         @click.stop @change="toggleSelectConv(c.id)" />
+            <span v-if="conversationLoading[c.id]" class="conv-loading">
+              <el-icon class="is-loading"><Loading /></el-icon>
+            </span>
+            <span v-if="conversationUnread[c.id] && c.id !== activeConvId" class="conv-unread"></span>
+            <span v-if="!batchMode" class="conv-title" :class="{ 'conv-title-input': editingConvId === c.id }">
+              <input v-if="editingConvId === c.id" v-model="renameText" class="rename-input"
+                     @keyup.enter="confirmRename(c)" @keyup.esc="cancelRename" @blur="confirmRename(c)" />
+              <template v-else>{{ c.title || '新对话' }}</template>
+            </span>
+            <span v-else class="conv-title">{{ c.title || '新对话' }}</span>
+            <el-icon v-if="!batchMode && editingConvId !== c.id" class="conv-del" @click.stop="delConversation(c.id)"><Delete /></el-icon>
           </div>
           <el-empty v-if="!conversations.length" description="暂无会话" :image-size="60" />
         </div>
@@ -31,9 +55,10 @@
             <template v-if="m.role === 'USER'">{{ m.question }}</template>
             <!-- ASSISTANT -->
             <template v-else>
-              <div v-if="m.clarifyOptions && m.clarifyOptions.length" class="assistant-content">
+              <div v-if="(m.clarifyOptions && m.clarifyOptions.length) || m.clarification" class="assistant-content">
                 <div v-if="m.summary" class="msg-summary">{{ m.summary }}</div>
-                <div class="suggestion-block">
+                <div v-if="m.clarification" class="msg-summary">{{ m.clarification }}</div>
+                <div v-if="m.clarifyOptions && m.clarifyOptions.length" class="suggestion-block">
                   <span class="suggestion-label">请选择澄清方向</span>
                   <div class="chip-row">
                     <button v-for="o in m.clarifyOptions" :key="o" class="chip" @click="onClarify(o)">{{ o }}</button>
@@ -54,7 +79,7 @@
                 <div v-if="m.sqlText" class="result-block">
                   <div class="result-toolbar">
                     <StatusTag :type="m.routeChannel === 'SEMANTIC' ? 'success' : 'warning'"
-                      :text="m.routeChannel === 'SEMANTIC' ? '语义指标' : 'NL2SQL'" />
+                      :text="labelOf(CHANNEL_LABELS, m.routeChannel, '—')" />
                     <StatusTag v-if="dsName(m.datasourceId)" type="info" :text="dsName(m.datasourceId)" />
                     <span class="toolbar-spacer" />
                     <AppButton link @click="toggleSql(m)">{{ sqlOpen[m.id] ? '隐藏 SQL' : '查看 SQL' }}</AppButton>
@@ -92,7 +117,7 @@
           </div>
         </div>
 
-        <div v-if="loading" class="msg assistant">
+        <div v-if="isConvLoading" class="msg assistant">
           <div class="bubble typing">
             <span class="typing-text">{{ progressText || '正在分析数据' }}</span>
             <span class="typing-dots">
@@ -122,7 +147,8 @@
             <AppInput v-model="input" type="textarea" :rows="3" class="composer-input"
                       placeholder="输入数据问题，如：近30天各区域销售额"
                       @keydown.enter.exact.prevent="send" />
-            <AppButton class="send-btn" type="primary" circle :disabled="!currentDs || loading" @click="send">
+            <AppButton class="send-btn" type="primary" circle
+                      :disabled="!currentDs || isConvLoading" @click="send">
               <el-icon :size="18"><Promotion /></el-icon>
             </AppButton>
           </div>
@@ -165,12 +191,12 @@
     <el-drawer v-model="traceDrawer" title="消息处理链路" size="640px">
       <template v-if="traceData">
         <el-descriptions :column="2" border size="small">
-          <el-descriptions-item label="意图">{{ traceData.message?.intent || '—' }}</el-descriptions-item>
-          <el-descriptions-item label="路由">{{ traceData.message?.routeChannel || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="意图">{{ labelOf(INTENT_LABELS, traceData.message?.intent) }}</el-descriptions-item>
+          <el-descriptions-item label="通道">{{ labelOf(CHANNEL_LABELS, traceData.message?.routeChannel) }}</el-descriptions-item>
           <el-descriptions-item label="指标">{{ traceData.message?.matchedMetricName || traceData.message?.matchedMetricId || '—' }}</el-descriptions-item>
           <el-descriptions-item label="行数">{{ traceData.message?.rowCount ?? '—' }}</el-descriptions-item>
-          <el-descriptions-item label="耗时">{{ traceData.message?.elapsedMs ?? '—' }} ms</el-descriptions-item>
-          <el-descriptions-item label="traceId">{{ traceData.message?.traceId || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="耗时">{{ traceData.message?.elapsedMs ?? '—' }} 毫秒</el-descriptions-item>
+          <el-descriptions-item label="追踪编号">{{ traceData.message?.traceId || '—' }}</el-descriptions-item>
         </el-descriptions>
 
         <div v-if="traceData.message?.sqlText" class="trace-section">
@@ -181,7 +207,7 @@
           <div class="trace-label">LLM 调用时间线（{{ traceData.llmCalls.length }} 次）</div>
           <el-collapse>
             <el-collapse-item v-for="c in traceData.llmCalls" :key="c.id"
-                              :title="`#${c.id} ${c.step} · ${c.status} · ${c.elapsedMs ?? '—'}ms · ${c.inputTokens ?? '—'}/${c.outputTokens ?? '—'} tokens`">
+                              :title="`#${c.id} ${labelOf(STEP_LABELS, c.step, c.step)} · ${labelOf(RUN_STATUS_LABELS, c.status, c.status)} · ${c.elapsedMs ?? '—'} 毫秒 · 输入 ${c.inputTokens ?? '—'} / 输出 ${c.outputTokens ?? '—'} Token`">
               <CodeBlock label="输入" :code="c.inputText" max-height="260px" />
               <CodeBlock label="输出" :code="c.outputText" max-height="260px" />
               <div v-if="c.errorMsg" class="error-note mt8">错误：{{ c.errorMsg }}</div>
@@ -199,21 +225,23 @@
 </template>
 
 <script setup>
-import { ref, onMounted, nextTick, reactive } from 'vue'
+import { ref, onMounted, nextTick, reactive, computed } from 'vue'
 import { ElMessage } from 'element-plus'
+import { useUserStore } from '@/store/user'
 import {
-  listConversations, createConversation, deleteConversation,
+  listConversations, createConversation, deleteConversation, renameConversation, batchDeleteConversations,
   listMessages, askQuestion, listQuickQueries, deleteQuickQuery,
   addFeedback, getMessageTrace, listRecommendations,
   createShare, exportImage
 } from '@/api'
 import { buildChartOption } from '@/utils/chartOption'
+import { INTENT_LABELS, CHANNEL_LABELS, STEP_LABELS, RUN_STATUS_LABELS, labelOf } from '@/utils/labels'
 import { useDataSources } from '@/composables/useDataSources'
-import ChartView from '@/components/ChartView.vue'
-import CodeBlock from '@/components/CodeBlock.vue'
-import ResultTable from '@/components/ResultTable.vue'
-import FormDialog from '@/components/FormDialog.vue'
-import DataSourceSelect from '@/components/DataSourceSelect.vue'
+import ChartView from '@/components/business/ChartView.vue'
+import CodeBlock from '@/components/common/CodeBlock.vue'
+import ResultTable from '@/components/business/ResultTable.vue'
+import FormDialog from '@/components/common/FormDialog.vue'
+import DataSourceSelect from '@/components/business/DataSourceSelect.vue'
 import { AppButton, AppInput, AppSelect, DataTable, StatusTag } from '@/components/base'
 
 const conversations = ref([])
@@ -225,11 +253,22 @@ const { nameOf: dsName, ensureLoaded: loadDataSources } = useDataSources()
 const currentDs = ref(null)
 const activeConvId = ref(null)
 const input = ref('')
-const loading = ref(false)
 const progressText = ref('')
 const msgBox = ref(null)
 const feedbacks = reactive({})
 const sqlOpen = reactive({})
+const userStore = useUserStore()
+
+// 按会话维度的状态（支持多会话并发问答）
+const conversationLoading = reactive({})   // { [convId]: true/false }
+const conversationUnread = reactive({})    // { [convId]: true/false }
+const batchMode = ref(false)
+const selectedConvs = ref([])
+const editingConvId = ref(null)
+const renameText = ref('')
+
+// 当前会话是否正在 loading（用于发送按钮禁用 + 思考中动画）
+const isConvLoading = computed(() => !!activeConvId.value && conversationLoading[activeConvId.value])
 
 const thumbReasonOptions = [
   { label: 'SQL 错误', value: 'SQL 错误' },
@@ -242,8 +281,8 @@ const traceQueryColumns = [
   { prop: 'routeChannel', label: '通道', width: 90 },
   { prop: 'status', label: '状态', width: 90 },
   { prop: 'rowCount', label: '行数', width: 70 },
-  { prop: 'elapsedMs', label: '耗时(ms)', width: 90 },
-  { prop: 'sqlText', label: 'SQL', minWidth: 200, showOverflowTooltip: true }
+  { prop: 'elapsedMs', label: '耗时（毫秒）', width: 100 },
+  { prop: 'sqlText', label: 'SQL 语句', minWidth: 200, showOverflowTooltip: true }
 ]
 
 // 点踩弹窗
@@ -289,6 +328,7 @@ let openSeq = 0
 async function openConversation(id) {
   const seq = ++openSeq
   activeConvId.value = id
+  delete conversationUnread[id]  // 清除未读标记
   const list = await listMessages(id)
   if (seq !== openSeq) return
   list.forEach(decorateMessage)
@@ -309,7 +349,8 @@ function decorateMessage(m) {
 }
 
 async function onDsChange() {
-  await newConversation()
+  // 切换数据源不创建新会话，仅刷新推荐问题
+  await loadRecommendations()
 }
 
 async function loadRecommendations() {
@@ -324,7 +365,53 @@ async function loadRecommendations() {
 async function delConversation(id) {
   await deleteConversation(id)
   if (activeConvId.value === id) activeConvId.value = null
+  delete conversationLoading[id]
+  delete conversationUnread[id]
   await loadConversations()
+}
+
+// ===== 会话重命名 =====
+function startRename(c) {
+  editingConvId.value = c.id
+  renameText.value = c.title || '新对话'
+}
+
+async function confirmRename(c) {
+  if (editingConvId.value !== c.id) return
+  const title = renameText.value.trim()
+  if (title && title !== c.title) {
+    try {
+      await renameConversation(c.id, title)
+      c.title = title
+    } catch (e) { /* 拦截器已提示 */ }
+  }
+  editingConvId.value = null
+}
+
+function cancelRename() {
+  editingConvId.value = null
+}
+
+// ===== 批量管理 =====
+function toggleSelectConv(id) {
+  const idx = selectedConvs.value.indexOf(id)
+  if (idx >= 0) selectedConvs.value.splice(idx, 1)
+  else selectedConvs.value.push(id)
+}
+
+async function doBatchDelete() {
+  if (!selectedConvs.value.length) return
+  try {
+    await batchDeleteConversations(selectedConvs.value.slice())
+    selectedConvs.value = []
+    batchMode.value = false
+    if (activeConvId.value && !conversations.value.find(c => c.id === activeConvId.value)) {
+      activeConvId.value = null
+      messages.value = []
+    }
+    await loadConversations()
+    ElMessage.success('已删除选中会话')
+  } catch (e) { /* 拦截器已提示 */ }
 }
 
 async function send() {
@@ -348,41 +435,52 @@ async function ask(question, convIdOverride) {
     ElMessage.warning('请先在左侧选择数据源')
     return
   }
-  loading.value = true
-  progressText.value = '准备中'
-  // 本地插入用户消息
-  const userMsg = { id: 'u' + Date.now(), role: 'USER', question }
-  messages.value.push(userMsg)
-  scrollBottom()
-  try {
-    let convId = convIdOverride || activeConvId.value
-    if (!convId) {
-      const c = await createConversation(currentDs.value === 'auto' ? null : currentDs.value)
-      convId = c.id
-      activeConvId.value = convId
-      await loadConversations()
-    }
-    const result = await askStream(convId, question)
-    messages.value.push(decorateMessage(
-      { id: localAssistantId(result), role: 'ASSISTANT', ...result }
-    ))
+  let convId = convIdOverride || activeConvId.value
+  if (!convId) {
+    const c = await createConversation(currentDs.value === 'auto' ? null : currentDs.value)
+    convId = c.id
+    activeConvId.value = convId
+    await loadConversations()
+  }
+  // 标记该会话正在 loading
+  conversationLoading[convId] = true
+  if (convId === activeConvId.value) {
+    progressText.value = '准备中'
+    // 本地插入用户消息
+    messages.value.push({ id: 'u' + Date.now(), role: 'USER', question })
     scrollBottom()
+  }
+  try {
+    const result = await askStream(convId, question)
+    pushResult(convId, result)
   } catch (e) {
     // 流式失败回退同步接口
     try {
-      let convId = convIdOverride || activeConvId.value
       const result = await askQuestion(convId, {
         question,
         datasourceId: currentDs.value === 'auto' ? null : currentDs.value
       })
-      messages.value.push(decorateMessage(
-        { id: localAssistantId(result), role: 'ASSISTANT', ...result }
-      ))
-      scrollBottom()
+      pushResult(convId, result)
     } catch (e2) { /* 错误已由拦截器提示 */ }
   } finally {
-    loading.value = false
-    progressText.value = ''
+    conversationLoading[convId] = false
+    if (convId === activeConvId.value) {
+      progressText.value = ''
+    }
+    // 刷新会话列表（自动命名后标题会更新）
+    loadConversations()
+  }
+}
+
+/** 将结果推送到对应会话（活动会话直接渲染，非活动会话标记未读） */
+function pushResult(convId, result) {
+  if (convId === activeConvId.value) {
+    messages.value.push(decorateMessage(
+      { id: localAssistantId(result), role: 'ASSISTANT', ...result }
+    ))
+    scrollBottom()
+  } else {
+    conversationUnread[convId] = true
   }
 }
 
@@ -395,39 +493,53 @@ const PROGRESS_LABEL = {
 async function askStream(convId, question) {
   const token = userStore.token
   const dsId = currentDs.value === 'auto' ? null : currentDs.value
-  const resp = await fetch(`/api/v1/chat/conversations/${convId}/messages/stream`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-    body: JSON.stringify({ question, datasourceId: dsId })
-  })
-  if (!resp.ok || !resp.body) throw new Error('流式请求失败')
-  const reader = resp.body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  let result = null
-  while (true) {
-    const { value, done } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    const parts = buffer.split('\n\n')
-    buffer = parts.pop()
-    for (const part of parts) {
-      let event = '', data = ''
-      for (const line of part.split('\n')) {
-        if (line.startsWith('event:')) event = line.slice(6).trim()
-        else if (line.startsWith('data:')) data += line.slice(5).trim()
-      }
-      if (event === 'progress') {
-        progressText.value = PROGRESS_LABEL[data] || data
-      } else if (event === 'result') {
-        result = JSON.parse(data)
-      } else if (event === 'error') {
-        throw new Error(data)
+  // 前端超时控制：120s 后 abort + cancel reader，触发回退同步
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(), 120000)
+  try {
+    const resp = await fetch(`/api/v1/chat/conversations/${convId}/messages/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ question, datasourceId: dsId }),
+      signal: controller.signal
+    })
+    if (!resp.ok || !resp.body) throw new Error('流式请求失败')
+    const reader = resp.body.getReader()
+    // AbortController 对已建立的 reader.read() 不一定生效，手动 cancel reader
+    controller.signal.addEventListener('abort', () => {
+      try { reader.cancel() } catch (e) { /* ignore */ }
+    })
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let result = null
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const parts = buffer.split('\n\n')
+      buffer = parts.pop()
+      for (const part of parts) {
+        let event = '', data = ''
+        for (const line of part.split('\n')) {
+          if (line.startsWith('event:')) event = line.slice(6).trim()
+          else if (line.startsWith('data:')) data += line.slice(5).trim()
+        }
+        if (event === 'progress') {
+          if (convId === activeConvId.value) {
+            progressText.value = PROGRESS_LABEL[data] || data
+          }
+        } else if (event === 'result') {
+          result = JSON.parse(data)
+        } else if (event === 'error') {
+          throw new Error(data)
+        }
       }
     }
+    if (!result) throw new Error('未收到结果')
+    return result
+  } finally {
+    clearTimeout(timeoutId)
   }
-  if (!result) throw new Error('未收到结果')
-  return result
 }
 
 function localAssistantId(r) {
@@ -618,6 +730,12 @@ function copyShare() {
   margin-bottom: 8px;
 }
 
+.sidebar-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .conv-list {
   flex: 1;
   overflow: auto;
@@ -647,6 +765,44 @@ function copyShare() {
   background: var(--color-primary-tint);
   color: var(--color-corporate-blue-dark);
   font-weight: 500;
+}
+
+.conv-item.selected {
+  background: var(--color-primary-tint);
+}
+
+/* 加载中图标 */
+.conv-loading {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  color: var(--el-color-primary);
+  font-size: 14px;
+}
+
+/* 未读红点 */
+.conv-unread {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--el-color-danger);
+  margin-left: 2px;
+}
+
+/* 重命名输入框 */
+.rename-input {
+  width: 100%;
+  font-size: 14px;
+  border: 1px solid var(--el-color-primary);
+  border-radius: 4px;
+  padding: 2px 6px;
+  outline: none;
+  background: #fff;
+}
+
+.conv-title-input {
+  display: block;
 }
 
 .conv-title {

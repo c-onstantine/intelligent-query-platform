@@ -83,8 +83,8 @@ import {
   listTables, getTable, updateTable, updateTableColumns
 } from '@/api'
 import { useDataSources } from '@/composables/useDataSources'
-import AdminCard from '@/components/AdminCard.vue'
-import DataSourceSelect from '@/components/DataSourceSelect.vue'
+import AdminCard from '@/components/common/AdminCard.vue'
+import DataSourceSelect from '@/components/business/DataSourceSelect.vue'
 import { AppButton, AppInput, AppSelect, DataTable, TableAction, StatusTag, FilterBar } from '@/components/base'
 
 const list = ref([])
@@ -112,7 +112,7 @@ const syncedOptions = [
 ]
 
 const columns = [
-  { prop: 'id', label: 'ID', width: 60, align: 'center' },
+  { prop: 'id', label: '编号', width: 60, align: 'center' },
   { prop: 'tableLabel', label: '表名', minWidth: 200, showOverflowTooltip: true },
   { prop: 'businessName', label: '业务名称', minWidth: 140, showOverflowTooltip: true },
   { prop: 'topic', label: '主题', width: 120, showOverflowTooltip: true },
@@ -124,15 +124,15 @@ const columnDefs = [
   { prop: 'columnName', label: '字段', minWidth: 120 },
   { prop: 'dataType', label: '类型', width: 100 },
   { key: 'businessName', label: '业务名称', minWidth: 120, slot: 'businessName' },
-  { key: 'roleType', label: '角色', width: 120, slot: 'roleType', headerTip: 'DIMENSION=维度（分组/过滤），MEASURE=度量（被聚合），TIME=时间维度，ID=主键标识' },
+  { key: 'roleType', label: '角色', width: 120, slot: 'roleType', headerTip: '维度=分组或过滤用的字段；度量=被聚合统计的字段；时间=时间维度；主键=表的唯一标识' },
   { key: 'isTimeField', label: '时间字段', width: 90, align: 'center', slot: 'isTimeField' }
 ]
 
 const roleOptions = [
-  { label: 'DIMENSION', value: 'DIMENSION' },
-  { label: 'MEASURE', value: 'MEASURE' },
-  { label: 'TIME', value: 'TIME' },
-  { label: 'ID', value: 'ID' }
+  { label: '维度', value: 'DIMENSION' },
+  { label: '度量', value: 'MEASURE' },
+  { label: '时间', value: 'TIME' },
+  { label: '主键', value: 'ID' }
 ]
 
 onMounted(async () => {

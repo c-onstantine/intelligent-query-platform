@@ -6,7 +6,7 @@
         <el-button type="primary" size="small" @click="openCreate">＋ 新建角色</el-button>
       </template>
       <el-table :data="list" border>
-        <el-table-column prop="id" label="ID" width="64" align="center" />
+        <el-table-column prop="id" label="编号" width="64" align="center" />
         <el-table-column prop="roleName" label="角色名" min-width="130" />
         <el-table-column prop="roleCode" label="角色编码" min-width="150" />
         <el-table-column label="类型" width="90" align="center">
@@ -15,14 +15,16 @@
           </template>
         </el-table-column>
         <el-table-column prop="userCount" label="用户数" width="90" align="center" />
-        <el-table-column label="操作" width="250" align="center">
+        <el-table-column label="操作" min-width="180" align="center">
           <template #default="{ row }">
-            <el-button link type="primary" size="small" @click="openMenus(row)"
-              :disabled="row.roleCode === 'ADMIN'">配置菜单</el-button>
-            <el-button link type="primary" size="small" @click="openRename(row)"
-              :disabled="row.roleCode === 'ADMIN'">改名</el-button>
-            <el-button link type="danger" size="small" @click="remove(row)"
-              :disabled="row.preset">删除</el-button>
+            <div class="table-actions">
+              <el-button link type="primary" size="small" @click="openMenus(row)"
+                :disabled="row.roleCode === 'ADMIN'">配置菜单</el-button>
+              <el-button link type="primary" size="small" @click="openRename(row)"
+                :disabled="row.roleCode === 'ADMIN'">改名</el-button>
+              <el-button link type="danger" size="small" @click="remove(row)"
+                :disabled="row.preset">删除</el-button>
+            </div>
           </template>
         </el-table-column>
       </el-table>
@@ -46,7 +48,7 @@ import {
   listRoles, createRole, updateRole, deleteRole,
   getRoleMenus, updateRoleMenus, getRoleMenuTree
 } from '@/api'
-import AdminCard from '@/components/AdminCard.vue'
+import AdminCard from '@/components/common/AdminCard.vue'
 
 const list = ref([])
 const menuTree = ref([])

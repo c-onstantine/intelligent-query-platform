@@ -39,7 +39,7 @@
     <el-dialog v-model="detailDialog" title="评测案例详情" width="680px">
       <template v-if="current">
         <el-descriptions :column="1" border>
-          <el-descriptions-item label="类型">{{ current.caseType || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="类型">{{ labelOf(CASE_TYPE_LABELS, current.caseType) }}</el-descriptions-item>
           <el-descriptions-item label="状态">{{ statusText(current.status) }}</el-descriptions-item>
           <el-descriptions-item label="问句">{{ current.question || '—' }}</el-descriptions-item>
           <el-descriptions-item label="数据源 ID">{{ current.datasourceId || '—' }}</el-descriptions-item>
@@ -61,7 +61,7 @@
           <CodeBlock label="当前实际 SQL（参考）" :code="current.actualSql" empty="（无）" />
         </div>
         <AppInput v-model="expectedSql" type="textarea" :rows="5" placeholder="填写正确的 SQL" />
-        <div class="hint">保存后状态将标记为 ANNOTATED，进入黄金集参与回归评测。</div>
+        <div class="hint">保存后状态将标记为「已标注」，进入标准答案集参与回归评测。</div>
       </template>
     </FormDialog>
 
@@ -79,7 +79,7 @@
           <el-descriptions-item label="准确率">{{ report.accuracy }}%</el-descriptions-item>
         </el-descriptions>
         <el-table :data="reportDetails" border size="small" max-height="420">
-          <el-table-column prop="id" label="ID" width="60" />
+          <el-table-column prop="id" label="编号" width="60" />
           <el-table-column prop="question" label="问句" min-width="160" show-overflow-tooltip />
           <el-table-column label="结果" width="80" align="center">
             <template #default="{ row }">
@@ -97,10 +97,11 @@
 import { ref, onMounted, reactive } from 'vue'
 import { ElMessage } from 'element-plus'
 import { listCases, annotateCase, fromEvaluation, runEvaluation } from '@/api'
-import AdminCard from '@/components/AdminCard.vue'
-import FormDialog from '@/components/FormDialog.vue'
-import CodeBlock from '@/components/CodeBlock.vue'
+import AdminCard from '@/components/common/AdminCard.vue'
+import FormDialog from '@/components/common/FormDialog.vue'
+import CodeBlock from '@/components/common/CodeBlock.vue'
 import { AppButton, AppInput, AppSelect, DataTable, TableAction, StatusTag, FilterBar } from '@/components/base'
+import { CASE_TYPE_LABELS, labelOf } from '@/utils/labels'
 
 const list = ref([])
 const query = reactive({ caseType: null, status: null })
@@ -121,13 +122,13 @@ const STATUS_MAP = {
 }
 
 const CASE_TYPE_MAP = {
-  BAD_CASE: { text: 'BAD_CASE', type: 'warning' },
-  GOLDEN: { text: 'GOLDEN', type: 'success' }
+  BAD_CASE: { text: '错题案例', type: 'warning' },
+  GOLDEN: { text: '标准答案', type: 'success' }
 }
 
 const caseTypeOptions = [
-  { label: 'BAD_CASE', value: 'BAD_CASE' },
-  { label: 'GOLDEN', value: 'GOLDEN' }
+  { label: '错题案例', value: 'BAD_CASE' },
+  { label: '标准答案', value: 'GOLDEN' }
 ]
 
 const statusOptions = [
@@ -137,10 +138,10 @@ const statusOptions = [
 ]
 
 const columns = [
-  { prop: 'id', label: 'ID', width: 60 },
+  { prop: 'id', label: '编号', width: 60 },
   { key: 'caseType', label: '类型', width: 110, slot: 'caseType' },
   { key: 'status', label: '状态', width: 100, slot: 'status' },
-  { key: 'question', label: '问句', minWidth: 160, slot: 'question' },
+  { key: 'question', label: '问句', minWidth: 160, slot: 'question', showOverflowTooltip: true },
   { key: 'sqlMatch', label: 'SQL 正确性', width: 110, slot: 'sqlMatch' }
 ]
 

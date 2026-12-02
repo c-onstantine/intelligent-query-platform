@@ -48,9 +48,9 @@
           <AppInput v-model="form.description" type="textarea" :rows="2" />
         </el-form-item>
 
-        <template v-if="form.metricType === 'SIMPLE' || form.metricType === 'RATIO'">
+        <template v-if="form.metricType === 'SIMPLE'">
           <el-form-item>
-            <template #label>语义模型<FieldTip content="指标的 SQL 来源模型，度量和维度选项来自该模型的配置。SIMPLE 和 RATIO 类型必选" /></template>
+            <template #label>语义模型<FieldTip content="指标的 SQL 来源模型，度量和维度选项来自该模型的配置。单度量类型必选" /></template>
             <AppSelect v-model="form.modelId" :options="modelOptions" filterable width="100%"
               placeholder="选择模型" @change="onModelChange" />
           </el-form-item>
@@ -58,7 +58,7 @@
 
         <template v-if="form.metricType === 'SIMPLE'">
           <el-form-item>
-            <template #label>度量<FieldTip content="被聚合的统计列+聚合函数，如 SUM(amount)=总销售额。选项来自所选语义模型的 measures 定义" /></template>
+            <template #label>度量<FieldTip content="被聚合统计的字段加聚合方式，如 amount 求和 = 总销售额。选项来自所选语义模型的度量定义" /></template>
             <AppSelect v-model="form.measureName" :options="measureSelectOptions" filterable width="100%"
               :disabled="!form.modelId" placeholder="选择度量" />
           </el-form-item>
@@ -66,21 +66,53 @@
 
         <template v-if="form.metricType === 'RATIO'">
           <el-form-item>
-            <template #label>分子度量<FieldTip content="比率的分子，即「部分」的度量。如活跃用户数。自动用 NULLIF(分母,0) 保护除零" /></template>
-            <AppSelect v-model="form.numeratorMeasure" :options="measureSelectOptions" filterable width="100%"
-              :disabled="!form.modelId" placeholder="分子" />
+            <template #label>分子指标<FieldTip content="比率的分子，引用一个已创建的单度量指标（如「活跃用户数」）。指标自身固化的口径自动生效，也可在此处追加筛选" /></template>
+            <AppSelect v-model="form.numeratorMeasure" :options="metricOptions" filterable width="100%"
+              placeholder="选择指标" @change="onNumChange" />
           </el-form-item>
           <el-form-item>
-            <template #label>分母度量<FieldTip content="比率的分母，即「整体」的度量。如总用户数。不能与分子相同" /></template>
-            <AppSelect v-model="form.denominatorMeasure" :options="measureSelectOptions" filterable width="100%"
-              :disabled="!form.modelId" placeholder="分母" />
+            <template #label>分母指标<FieldTip content="比率的分母，引用一个已创建的单度量指标（如「用户总数」）。分母为 0 时结果为空而非报错" /></template>
+            <AppSelect v-model="form.denominatorMeasure" :options="metricOptions" filterable width="100%"
+              placeholder="选择指标" @change="onDenChange" />
           </el-form-item>
-          <div class="form-tip">比率指标自动用 NULLIF(分母, 0) 保护：分母为 0 时返回空而非报错</div>
+          <div class="form-tip">分子分母可引用不同模型（须同一数据源）；比率自带除零保护</div>
+
+          <el-form-item>
+            <template #label>分子口径筛选器<FieldTip content="追加在分子指标口径之上的过滤条件，只作用于分子。如分子是「订单总数」时追加 status=paid，得到「已支付订单占比」的分子" /></template>
+            <div class="filter-rows">
+              <div v-for="(f, i) in form.numeratorFilters" :key="i" class="filter-row">
+                <AppSelect v-model="f.dim" :options="numFilterDimOptions" filterable size="small"
+                  placeholder="维度" :disabled="!numModelDetail" width="140px" />
+                <AppSelect v-model="f.op" :options="filterOpOptions" size="small" width="88px" :clearable="false" />
+                <AppInput v-model="f.value" size="small" placeholder="值（IN 用逗号分隔）" class="filter-value" />
+                <TableAction type="danger" @click="form.numeratorFilters.splice(i, 1)">删除</TableAction>
+              </div>
+              <AppButton class="btn-add-row" :disabled="!numModelDetail"
+                @click="form.numeratorFilters.push({ dim: '', op: '=', value: '' })">＋ 添加筛选</AppButton>
+            </div>
+            <div class="form-tip">只作用于分子，与分母筛选、查询时过滤分开</div>
+          </el-form-item>
+
+          <el-form-item>
+            <template #label>分母口径筛选器<FieldTip content="追加在分母指标口径之上的过滤条件，只作用于分母" /></template>
+            <div class="filter-rows">
+              <div v-for="(f, i) in form.denominatorFilters" :key="i" class="filter-row">
+                <AppSelect v-model="f.dim" :options="denFilterDimOptions" filterable size="small"
+                  placeholder="维度" :disabled="!denModelDetail" width="140px" />
+                <AppSelect v-model="f.op" :options="filterOpOptions" size="small" width="88px" :clearable="false" />
+                <AppInput v-model="f.value" size="small" placeholder="值（IN 用逗号分隔）" class="filter-value" />
+                <TableAction type="danger" @click="form.denominatorFilters.splice(i, 1)">删除</TableAction>
+              </div>
+              <AppButton class="btn-add-row" :disabled="!denModelDetail"
+                @click="form.denominatorFilters.push({ dim: '', op: '=', value: '' })">＋ 添加筛选</AppButton>
+            </div>
+            <div class="form-tip">只作用于分母</div>
+          </el-form-item>
         </template>
 
-        <template v-if="form.metricType === 'SIMPLE' || form.metricType === 'RATIO'">
+        <template v-if="form.metricType === 'SIMPLE'">
           <el-form-item>
-            <template #label>口径筛选器<FieldTip content="固化过滤条件，查询时自动生效，编译为 CASE WHEN 条件聚合。如「退款GMV」= status=refunded。只作用于本指标，与查询时 WHERE 过滤器分离" /></template>
+            <template #label>口径筛选器<FieldTip content="固化过滤条件，查询时自动生效，只统计满足条件的行。如「退款GMV」= 订单状态为已退款。只作用于本指标，与查询时输入的过滤条件分开" /></template>
             <div class="filter-rows">
               <div v-for="(f, i) in form.metricFilters" :key="i" class="filter-row">
                 <AppSelect v-model="f.dim" :options="filterDimensionOptions" filterable size="small"
@@ -92,7 +124,7 @@
               <AppButton class="btn-add-row" :disabled="!form.modelId"
                 @click="form.metricFilters.push({ dim: '', op: '=', value: '' })">＋ 添加筛选</AppButton>
             </div>
-            <div class="form-tip">固化指标口径（如"退款GMV"= status = refunded 的 GMV），查询时自动生效，只作用于本指标</div>
+            <div class="form-tip">固化指标口径（如"退款GMV"= 已退款订单的 GMV），查询时自动生效，只作用于本指标</div>
           </el-form-item>
         </template>
 
@@ -100,7 +132,7 @@
           <el-form-item>
             <template #label>表达式<FieldTip content="用方括号引用其它指标名做四则运算，如 [active_users] / [total_users] * 100。支持 + - * / ( )" /></template>
             <AppInput v-model="form.expression" type="textarea" :rows="3" placeholder="如 [近30天GMV] / [近30天活跃用户数] * 100" />
-            <div class="form-tip">用方括号引用其它指标；支持 + - * / ( ) 与 SUM / AVG / MAX / MIN / COUNT</div>
+            <div class="form-tip">用方括号引用其它指标；支持 + - * / ( ) 四则运算</div>
           </el-form-item>
           <el-form-item>
             <template #label>插入引用<FieldTip content="快速插入已创建的指标名到表达式，方括号自动补全" /></template>
@@ -134,9 +166,9 @@ import {
   previewMetric, listSemanticModels, getSemanticModel
 } from '@/api'
 import { confirmDelete } from '@/utils/confirm'
-import AdminCard from '@/components/AdminCard.vue'
-import FormDialog from '@/components/FormDialog.vue'
-import CodeBlock from '@/components/CodeBlock.vue'
+import AdminCard from '@/components/common/AdminCard.vue'
+import FormDialog from '@/components/common/FormDialog.vue'
+import CodeBlock from '@/components/common/CodeBlock.vue'
 import { AppButton, AppInput, AppSelect, DataTable, TableAction, StatusTag, FilterBar } from '@/components/base'
 
 const list = ref([])
@@ -149,18 +181,20 @@ const previewDialog = ref(false)
 const previewText = ref('')
 const previewParams = ref([])
 const modelDetail = ref(null)
+const numModelDetail = ref(null)
+const denModelDetail = ref(null)
 const tempRef = ref(null)
 
 const TYPE_MAP = {
-  SIMPLE: { text: 'SIMPLE', type: 'primary' },
-  RATIO: { text: 'RATIO', type: 'warning' },
-  DERIVED: { text: 'DERIVED', type: 'success' }
+  SIMPLE: { text: '单度量', type: 'primary' },
+  RATIO: { text: '比率', type: 'warning' },
+  DERIVED: { text: '表达式', type: 'success' }
 }
 
 const typeOptions = [
-  { label: 'SIMPLE（单度量）', value: 'SIMPLE' },
-  { label: 'RATIO（比率）', value: 'RATIO' },
-  { label: 'DERIVED（表达式）', value: 'DERIVED' }
+  { label: '单度量', value: 'SIMPLE' },
+  { label: '比率', value: 'RATIO' },
+  { label: '表达式', value: 'DERIVED' }
 ]
 
 const columns = [
@@ -189,13 +223,25 @@ const filterOpOptions = filterOps.map(o => ({ label: o, value: o }))
 const refMetricOptions = computed(() =>
   refMetrics.value.map(m => ({ label: m.label + '（' + m.name + '）', value: m.name }))
 )
+const metricOptions = computed(() =>
+  refMetrics.value.map(m => ({ label: m.label + '（' + m.name + '）', value: m.name }))
+)
+const numFilterDimOptions = computed(() =>
+  ((numModelDetail.value && numModelDetail.value.dimensions) || [])
+    .map(d => ({ label: d.name + (d.label ? '（' + d.label + '）' : ''), value: d.name }))
+)
+const denFilterDimOptions = computed(() =>
+  ((denModelDetail.value && denModelDetail.value.dimensions) || [])
+    .map(d => ({ label: d.name + (d.label ? '（' + d.label + '）' : ''), value: d.name }))
+)
 
 function emptyForm() {
   return {
     id: null, name: '', label: '', description: '',
     metricType: 'SIMPLE', modelId: null,
     measureName: '', numeratorMeasure: '', denominatorMeasure: '', expression: '',
-    metricFilters: [], owner: '', tags: '', enabled: 1
+    metricFilters: [], numeratorFilters: [], denominatorFilters: [],
+    owner: '', tags: '', enabled: 1
   }
 }
 const form = reactive(emptyForm())
@@ -223,29 +269,57 @@ function defineText(row) {
 function openCreate() {
   Object.assign(form, emptyForm())
   modelDetail.value = null
+  numModelDetail.value = null
+  denModelDetail.value = null
   tempRef.value = null
   refMetrics.value = list.value
   dialog.value = true
 }
 
+async function loadModelDetail(modelId) {
+  return modelId ? ((await getSemanticModel(modelId)) || null) : null
+}
+
+async function onNumChange() {
+  form.numeratorMeasure = form.numeratorMeasure || ''
+  const m = refMetrics.value.find(x => x.name === form.numeratorMeasure)
+  numModelDetail.value = m ? await loadModelDetail(m.modelId) : null
+}
+
+async function onDenChange() {
+  form.denominatorMeasure = form.denominatorMeasure || ''
+  const m = refMetrics.value.find(x => x.name === form.denominatorMeasure)
+  denModelDetail.value = m ? await loadModelDetail(m.modelId) : null
+}
+
 async function openEdit(row) {
   const m = await getMetric(row.id)
   Object.assign(form, emptyForm(), m, { tags: m.tags || '' })
-  form.metricFilters = []
-  if (m.metricFilters) {
-    try {
-      form.metricFilters = JSON.parse(m.metricFilters) || []
-    } catch {
-      form.metricFilters = []
-    }
-  }
+  form.metricFilters = parseFilters(m.metricFilters)
+  form.numeratorFilters = parseFilters(m.numeratorFilters)
+  form.denominatorFilters = parseFilters(m.denominatorFilters)
   modelDetail.value = null
+  numModelDetail.value = null
+  denModelDetail.value = null
   tempRef.value = null
   refMetrics.value = list.value
   if (form.modelId) {
     modelDetail.value = await getSemanticModel(form.modelId)
   }
+  if (row.metricType === 'RATIO') {
+    await onNumChange()
+    await onDenChange()
+  }
   dialog.value = true
+}
+
+function parseFilters(json) {
+  if (!json) return []
+  try {
+    return JSON.parse(json) || []
+  } catch {
+    return []
+  }
 }
 
 async function onModelChange() {
@@ -271,23 +345,28 @@ async function save() {
     return
   }
   if (form.metricType === 'RATIO' && (!form.numeratorMeasure || !form.denominatorMeasure)) {
-    ElMessage.warning('请选择分子、分母度量')
+    ElMessage.warning('请选择分子、分母指标')
     return
   }
   if (form.metricType === 'DERIVED' && !form.expression) {
     ElMessage.warning('请填写表达式')
     return
   }
-  if (form.metricType !== 'DERIVED' && !form.modelId) {
+  if (form.metricType === 'SIMPLE' && !form.modelId) {
     ElMessage.warning('请选择语义模型')
     return
   }
   saving.value = true
   try {
-    const filters = (form.metricFilters || []).filter(f => f.dim && f.value)
+    const toJson = (arr) => {
+      const valid = (arr || []).filter(f => f.dim && f.value)
+      return valid.length ? JSON.stringify(valid) : null
+    }
     const body = {
       ...form,
-      metricFilters: filters.length ? JSON.stringify(filters) : null
+      metricFilters: form.metricType === 'SIMPLE' ? toJson(form.metricFilters) : null,
+      numeratorFilters: form.metricType === 'RATIO' ? toJson(form.numeratorFilters) : null,
+      denominatorFilters: form.metricType === 'RATIO' ? toJson(form.denominatorFilters) : null
     }
     delete body.id
     if (form.id) {
