@@ -91,7 +91,9 @@
                 <div v-if="m.resultColumns && m.resultColumns.length" class="result-block">
                   <div class="block-head">
                     <span class="block-title">查询结果</span>
-                    <span v-if="m.rowCount != null" class="block-meta">{{ m.rowCount }} 行</span>
+                    <span v-if="m.rowCount != null" class="block-meta">
+                      {{ m.truncated ? '仅展示前 ' + m.rowCount + ' 行' : m.rowCount + ' 行' }}
+                    </span>
                   </div>
                   <ResultTable :columns="m.resultColumns" :rows="m.resultRows" :total="m.rowCount" />
                 </div>
@@ -232,7 +234,7 @@ import { ElMessage } from 'element-plus'
 import { useUserStore } from '@/store/user'
 import {
   listConversations, createConversation, deleteConversation, renameConversation, batchDeleteConversations,
-  listMessages, askQuestion, listQuickQueries, deleteQuickQuery,
+  listMessages, listQuickQueries, deleteQuickQuery,
   addFeedback, getMessageTrace, listRecommendations,
   createShare, exportImage
 } from '@/api'
@@ -456,14 +458,10 @@ async function ask(question, convIdOverride) {
     const result = await askStream(convId, question)
     pushResult(convId, result)
   } catch (e) {
-    // 流式失败回退同步接口
-    try {
-      const result = await askQuestion(convId, {
-        question,
-        datasourceId: currentDs.value === 'auto' ? null : currentDs.value
-      })
-      pushResult(convId, result)
-    } catch (e2) { /* 错误已由拦截器提示 */ }
+    ElMessage.error(e.name === 'AbortError' ? '请求超时，请稍后重试' : (e.message || '问数失败'))
+    if (convId === activeConvId.value) {
+      try { await openConversation(convId) } catch (e2) { /* 错误已由拦截器提示 */ }
+    }
   } finally {
     conversationLoading[convId] = false
     if (convId === activeConvId.value) {
@@ -495,9 +493,9 @@ const PROGRESS_LABEL = {
 async function askStream(convId, question) {
   const token = userStore.token
   const dsId = currentDs.value === 'auto' ? null : currentDs.value
-  // 前端超时控制：120s 后 abort + cancel reader，触发回退同步
+  // 前端超时控制：170s 后 abort；超时不自动重发，避免服务端仍在执行时重复请求
   const controller = new AbortController()
-  const timeoutId = setTimeout(() => controller.abort(), 120000)
+  const timeoutId = setTimeout(() => controller.abort(), 170000)
   try {
     const resp = await fetch(`/api/v1/chat/conversations/${convId}/messages/stream`, {
       method: 'POST',

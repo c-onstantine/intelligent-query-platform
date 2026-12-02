@@ -1,7 +1,6 @@
 package com.iqp.chat.support;
 
 import com.iqp.common.config.IqpProperties;
-import com.iqp.common.exception.BizException;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
@@ -19,15 +18,13 @@ public class ConcurrencyLimiter {
     private final IqpProperties properties;
     private final ConcurrentHashMap<Long, Semaphore> userPermits = new ConcurrentHashMap<>();
 
-    public void acquire(Long userId) {
+    public boolean tryAcquire(Long userId) {
         int max = properties.getSql().getMaxUserConcurrent();
         if (max <= 0) {
-            return;
+            return true;
         }
         Semaphore permit = userPermits.computeIfAbsent(userId, k -> new Semaphore(max, true));
-        if (!permit.tryAcquire()) {
-            throw new BizException("当前问数请求较多，请稍后再试");
-        }
+        return permit.tryAcquire();
     }
 
     public void release(Long userId) {

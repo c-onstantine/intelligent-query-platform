@@ -92,6 +92,7 @@ public class ChatService {
         private List<String> resultColumns = new ArrayList<>();
         private List<Map<String, Object>> resultRows = new ArrayList<>();
         private long rowCount;
+        private boolean truncated;
         private String summary;
         private Map<String, Object> chart;
         private List<String> suggestions = new ArrayList<>();
@@ -112,26 +113,15 @@ public class ChatService {
         return newConversation(CurrentUser.require(), datasourceId);
     }
 
-    @Transactional
     public AskResult ask(Long conversationId, Long datasourceId, String question) {
         return askCore(conversationId, datasourceId, question, null);
     }
 
-    @Transactional
     public AskResult askCore(Long conversationId, Long datasourceId, String question, java.util.function.Consumer<String> onProgress) {
         long start = System.currentTimeMillis();
         Long userId = CurrentUser.require();
-        concurrencyLimiter.acquire(userId);
         ConversationEntity conversation = ensureConversation(conversationId, userId, datasourceId);
         Long fixedDsId = conversation.getDatasourceId();
-
-        // 缓存查询（仅手动模式：数据源已知；自动模式数据源待路由，不缓存）
-        if (fixedDsId != null) {
-            AskResult cached = cacheService.get(userId, fixedDsId, question);
-            if (cached != null) {
-                return cached;
-            }
-        }
 
         // 自动路由模式：会话未绑定数据源 → LLM-1 从启用数据源中选择（叠加可见性过滤）
         boolean autoMode = fixedDsId == null;
@@ -150,27 +140,45 @@ public class ChatService {
             requireVisibleDatasource(userId, fixedDsId);
         }
 
-        String traceId = UUID.randomUUID().toString().replace("-", "");
-        MessageEntity userMsg = new MessageEntity();
-        userMsg.setConversationId(conversation.getId());
-        userMsg.setTraceId(traceId);
-        userMsg.setRole("USER");
-        userMsg.setQuestion(question);
-        messageMapper.insert(userMsg);
-
-        TraceContext ctx = TraceContext.builder()
-                .traceId(traceId)
-                .messageId(userMsg.getId())
-                .conversationId(conversation.getId())
-                .userId(userId)
-                .build();
-
-        AskResult result = new AskResult();
-        result.setConversationId(conversation.getId());
-        result.setUserMessageId(userMsg.getId());
-        result.setTraceId(traceId);
-
+        boolean permit = concurrencyLimiter.tryAcquire(userId);
+        if (!permit) {
+            throw new BizException(429, "当前问数请求较多，请稍后再试");
+        }
         try {
+            String traceId = UUID.randomUUID().toString().replace("-", "");
+            String cacheSalt = fixedDsId == null ? "" : lastUserQuestion(conversation.getId());
+            MessageEntity userMsg = new MessageEntity();
+            userMsg.setConversationId(conversation.getId());
+            userMsg.setTraceId(traceId);
+            userMsg.setRole("USER");
+            userMsg.setQuestion(question);
+            messageMapper.insert(userMsg);
+
+            TraceContext ctx = TraceContext.builder()
+                    .traceId(traceId)
+                    .messageId(userMsg.getId())
+                    .conversationId(conversation.getId())
+                    .userId(userId)
+                    .build();
+
+            AskResult result = new AskResult();
+            result.setConversationId(conversation.getId());
+            result.setUserMessageId(userMsg.getId());
+            result.setTraceId(traceId);
+
+            // 缓存命中：仍落本轮用户/助手消息，并回填当前会话与消息 ID
+            if (fixedDsId != null) {
+                AskResult cached = cacheService.get(userId, fixedDsId, question, cacheSalt);
+                if (cached != null) {
+                    cached.setConversationId(conversation.getId());
+                    cached.setUserMessageId(userMsg.getId());
+                    cached.setTraceId(traceId);
+                    cached.setElapsedMs(System.currentTimeMillis() - start);
+                    saveAssistant(conversation.getId(), cached);
+                    autoTitleConversation(conversation, question);
+                    return cached;
+                }
+            }
             // 术语匹配（字面命中）：口径注入 LLM-1 + 同义词扩展指标召回（仅手动模式，术语/向量按数据源隔离）
             String termBlock = "";
             String recallQuestion = question;
@@ -240,14 +248,16 @@ public class ChatService {
             autoTitleConversation(conversation, question);
             // 仅缓存有 summary 的结果，避免空白结果被缓存放大
             if (result.getSummary() != null && !result.getSummary().isBlank()) {
-                cacheService.put(userId, result.getDatasourceId(), question, result);
+                cacheService.put(userId, result.getDatasourceId(), question, cacheSalt, result);
             }
             return result;
         } catch (Exception e) {
             log.error("问数链路异常: question={}, error={}", question, e.getMessage(), e);
             throw new BizException("问数失败: " + e.getMessage());
         } finally {
-            concurrencyLimiter.release(userId);
+            if (permit) {
+                concurrencyLimiter.release(userId);
+            }
         }
     }
 
@@ -509,6 +519,16 @@ public class ChatService {
                 .replace("'", "''");
     }
 
+    /** 上一条用户问题：作为缓存上下文盐，防止追问跨会话命中旧结果 */
+    private String lastUserQuestion(Long conversationId) {
+        MessageEntity last = messageMapper.selectOne(new LambdaQueryWrapper<MessageEntity>()
+                .eq(MessageEntity::getConversationId, conversationId)
+                .eq(MessageEntity::getRole, "USER")
+                .orderByDesc(MessageEntity::getId)
+                .last("LIMIT 1"));
+        return last == null || last.getQuestion() == null ? "" : last.getQuestion();
+    }
+
     /** 多轮历史块（XML）：意图重建的依据，轮数由 chat.rewrite.history-rounds 控制 */
     private String buildHistoryBlock(Long conversationId) {
         int rounds = appConfigService.getInt("chat.rewrite.history-rounds", 5);
@@ -746,6 +766,7 @@ public class ChatService {
     private void executeRouted(TraceContext ctx, Long datasourceId, AskResult result) {
         log.info("问数路由开始: routeChannel={}, matchedMetric={}, rewrittenQuestion={}",
                 result.getRouteChannel(), result.getMatchedMetricName(), result.getRewrittenQuestion());
+        int fetchLimit = 0;
         if ("SEMANTIC".equals(result.getRouteChannel()) && result.getMatchedMetricName() != null) {
             try {
                 MetricQueryEngine.QueryRequest request = new MetricQueryEngine.QueryRequest();
@@ -772,14 +793,16 @@ public class ChatService {
             result.setRouteChannel("NL2SQL");
             result.setSqlText(generated.getSql());
             result.setSqlParams(generated.getParams());
+            fetchLimit = generated.getFetchLimit();
             log.info("NL2SQL SQL 生成成功: sql={}", generated.getSql());
         }
         com.iqp.nl2sql.service.TargetQueryExecutor.QueryResult executed =
                 securityQueryExecutor.execute(ctx, datasourceId, result.getRouteChannel(),
-                        result.getSqlText(), result.getSqlParams());
+                        result.getSqlText(), result.getSqlParams(), fetchLimit);
         result.setResultColumns(executed.getColumns());
         result.setResultRows(executed.getRows());
         result.setRowCount(executed.getRowCount());
+        result.setTruncated(executed.isTruncated());
         log.info("查询执行完成: channel={}, columns={}, rowCount={}",
                 result.getRouteChannel(), executed.getColumns().size(), executed.getRowCount());
     }
@@ -801,14 +824,18 @@ public class ChatService {
                 ? result.getResultRows().subList(0, 20) : result.getResultRows();
         String userPrompt = "问句：" + question + "\n" +
                 "结果列：" + columns + "\n" +
-                "总行数：" + result.getRowCount() + "\n" +
+                (result.isTruncated()
+                        ? "返回行数：" + result.getRowCount() + "（结果已截断，仅展示前 " + result.getRowCount() + " 行，勿表述为总计）\n"
+                        : "总行数：" + result.getRowCount() + "\n") +
                 "数据样例：" + toJson(sample) + "\n\n请输出 JSON：";
         LlmClient.ChatResult chat = llmInvoker.call(ctx, "SUMMARY", Prompts.SUMMARY_SYSTEM, userPrompt);
         JsonNode node = LlmOutputs.parseJson(objectMapper, chat.getContent());
         String summary = LlmOutputs.text(node, "summary", null);
         if (summary == null || summary.isBlank()) {
             log.warn("LLM-2 返回的 summary 为空，使用兜底文案: rowCount={}", result.getRowCount());
-            summary = "查询已完成，共 " + result.getRowCount() + " 行结果，详见下方数据表。";
+            summary = result.isTruncated()
+                    ? "查询结果较多，仅展示前 " + result.getRowCount() + " 行，详见下方数据表。"
+                    : "查询已完成，共 " + result.getRowCount() + " 行结果，详见下方数据表。";
         }
         result.setSummary(summary);
         JsonNode chart = node.path("chart");
@@ -839,6 +866,7 @@ public class ChatService {
         assistant.setResultColumns(toJson(result.getResultColumns()));
         assistant.setResultRows(toJson(result.getResultRows()));
         assistant.setRowCount(result.getRowCount());
+        assistant.setTruncated(result.isTruncated());
         assistant.setSummary(result.getClarification() != null ? result.getClarification() : result.getSummary());
         assistant.setChartConfig(result.getChart() == null ? null : toJson(result.getChart()));
         assistant.setSuggestions(toJson(result.getSuggestions()));

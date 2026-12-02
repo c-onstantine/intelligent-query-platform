@@ -43,6 +43,7 @@ public class IqpProperties {
     public static class Sql {
         private int queryTimeoutSeconds = 30;
         private long maxRows = 100000;
+        private int detailRowLimit = 1000;
         private int maxUserConcurrent = 2;
     }
 

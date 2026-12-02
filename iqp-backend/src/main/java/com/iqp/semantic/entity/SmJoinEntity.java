@@ -26,5 +26,8 @@ public class SmJoinEntity {
     /** LEFT / INNER */
     private String joinType;
 
+    /** MANY_TO_ONE / ONE_TO_MANY / ONE_TO_ONE（左模型 → 右模型） */
+    private String relationship;
+
     private LocalDateTime createdAt;
 }

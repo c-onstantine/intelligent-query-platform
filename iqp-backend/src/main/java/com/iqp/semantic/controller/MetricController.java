@@ -4,6 +4,7 @@ import org.springframework.security.access.prepost.PreAuthorize;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.iqp.chat.service.CacheService;
 import com.iqp.chat.service.EmbeddingService;
 import com.iqp.chat.support.EmbedRefType;
 import com.iqp.common.api.R;
@@ -49,6 +50,7 @@ public class MetricController {
     private final SmDimensionMapper dimensionMapper;
     private final MetricQueryEngine queryEngine;
     private final EmbeddingService embeddingService;
+    private final CacheService cacheService;
     private final ObjectMapper objectMapper;
 
     // ==================== 请求结构 ====================
@@ -110,7 +112,11 @@ public class MetricController {
         MetricEntity metric = new MetricEntity();
         apply(metric, req);
         metricMapper.insert(metric);
+        if (metric.getEnabled() != null && metric.getEnabled() == 1) {
+            queryEngine.validateResolvable(metric.getName());
+        }
         upsertEmbedding(metric);
+        cacheService.bumpVersion();
         return R.ok(metric.getId());
     }
 
@@ -119,12 +125,19 @@ public class MetricController {
     public R<Void> update(@PathVariable Long id, @RequestBody @Valid MetricSaveReq req) {
         MetricEntity metric = require(id);
         validate(req, id);
+        if (!metric.getName().equals(req.getName())) {
+            assertNotReferenced(metric.getName(), id, "重命名");
+        }
         if (req.getEnabled() != null && req.getEnabled() == 0) {
             assertNotReferenced(metric.getName(), id, "停用");
         }
         apply(metric, req);
         metricMapper.updateById(metric);
+        if (metric.getEnabled() != null && metric.getEnabled() == 1) {
+            queryEngine.validateResolvable(metric.getName());
+        }
         upsertEmbedding(metric);
+        cacheService.bumpVersion();
         return R.ok();
     }
 
@@ -135,6 +148,7 @@ public class MetricController {
         assertNotReferenced(metric.getName(), id, "删除");
         metricMapper.deleteById(id);
         embeddingService.delete(EmbedRefType.METRIC.name(), id);
+        cacheService.bumpVersion();
         return R.ok();
     }
 
@@ -242,6 +256,9 @@ public class MetricController {
                     if (req.getNumeratorMeasure().equals(req.getDenominatorMeasure())) {
                         throw new BizException("RATIO 指标分子分母不能相同");
                     }
+                    if (req.getName().equals(numRef.getName()) || req.getName().equals(denRef.getName())) {
+                        throw new BizException("RATIO 指标不能引用自身");
+                    }
                     validateSideFilters(req.getNumeratorFilters(), numRef, "分子");
                     validateSideFilters(req.getDenominatorFilters(), denRef, "分母");
                 } else {
@@ -323,6 +340,12 @@ public class MetricController {
     private void validateSideFilters(String json, MetricEntity refMetric, String side) {
         if (isBlank(json)) {
             return;
+        }
+        if (!"SIMPLE".equals(refMetric.getMetricType())) {
+            throw new BizException(side + "口径筛选仅支持引用 SIMPLE 指标: " + refMetric.getName());
+        }
+        if (refMetric.getModelId() == null) {
+            throw new BizException("被引用指标 " + refMetric.getName() + " 未绑定模型");
         }
         JsonNode arr;
         try {

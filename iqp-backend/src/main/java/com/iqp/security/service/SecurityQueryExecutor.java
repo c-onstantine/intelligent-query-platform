@@ -38,6 +38,12 @@ public class SecurityQueryExecutor {
 
     public TargetQueryExecutor.QueryResult execute(TraceContext ctx, Long datasourceId,
                                                    String routeChannel, String sql, List<Object> params) {
+        return execute(ctx, datasourceId, routeChannel, sql, params, 0);
+    }
+
+    public TargetQueryExecutor.QueryResult execute(TraceContext ctx, Long datasourceId,
+                                                   String routeChannel, String sql, List<Object> params,
+                                                   int fetchLimit) {
         long start = System.currentTimeMillis();
         String status = "SUCCESS";
         String errorMsg = null;
@@ -55,7 +61,7 @@ public class SecurityQueryExecutor {
                 }
             }
             TargetQueryExecutor.QueryResult result =
-                    targetQueryExecutor.execute(datasourceId, finalSql, params);
+                    targetQueryExecutor.execute(datasourceId, finalSql, params, fetchLimit);
             rowCount = result.getRowCount();
             if (ctx != null && ctx.getUserId() != null) {
                 applyColumnPermissions(ctx.getUserId(), datasourceId, result, finalSql);

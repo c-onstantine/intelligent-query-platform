@@ -9,6 +9,7 @@ import net.sf.jsqlparser.statement.Statements;
 import net.sf.jsqlparser.statement.select.*;
 import org.springframework.stereotype.Service;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -23,9 +24,14 @@ import java.util.regex.Pattern;
 @Service
 public class SqlSecurityGate {
 
+    private static final Set<String> FORBIDDEN_FUNCTIONS = Set.of(
+            "pg_sleep", "pg_sleep_for", "pg_sleep_until", "pg_read_file", "pg_read_binary_file",
+            "pg_ls_dir", "pg_stat_file", "pg_terminate_backend", "pg_cancel_backend", "pg_export_snapshot",
+            "pg_advisory_lock", "dblink", "dblink_connect", "lo_import", "lo_export", "lo_create", "lo_unlink",
+            "set_config", "query_to_xml", "copy_to_program", "generate_series", "generate_subscripts");
+
     private static final Pattern FORBIDDEN_FUNCTION = Pattern.compile(
-            "(?i)\\b(pg_sleep|pg_read_file|pg_read_binary_file|pg_ls_dir|dblink|lo_import|lo_export"
-                    + "|pg_catalog\\.pg_(read_file|ls_dir)|copy_to_program)\\s*\\(");
+            "(?i)\\b(" + String.join("|", FORBIDDEN_FUNCTIONS) + ")\\s*\\(");
 
     public String sanitize(String sql, Set<String> allowedTables) {
         if (sql == null || sql.isBlank()) {
@@ -73,7 +79,28 @@ public class SqlSecurityGate {
             return;
         }
         if (node instanceof SetOperationList setOp) {
-            setOp.getSelects().forEach(s -> validateSelect(s, allowedTables));
+            Set<String> scope = new HashSet<>(allowedTables);
+            if (setOp.getWithItemsList() != null) {
+                for (WithItem withItem : setOp.getWithItemsList()) {
+                    if (withItem.getAlias() != null && withItem.getAlias().getName() != null) {
+                        scope.add(withItem.getAlias().getName().replace("\"", "").toLowerCase());
+                    }
+                }
+                setOp.getWithItemsList().forEach(w -> validateSelect(w, scope));
+            }
+            setOp.getSelects().forEach(s -> validateSelect(s, scope));
+            if (setOp.getOrderByElements() != null) {
+                for (OrderByElement ob : setOp.getOrderByElements()) {
+                    validateExpression(ob.getExpression(), scope);
+                }
+            }
+            if (setOp.getLimit() != null) {
+                validateExpression(setOp.getLimit().getRowCount(), scope);
+                validateExpression(setOp.getLimit().getOffset(), scope);
+            }
+            if (setOp.getOffset() != null) {
+                validateExpression(setOp.getOffset().getOffset(), scope);
+            }
             return;
         }
         if (node instanceof ParenthesedSelect paren) {
@@ -95,7 +122,7 @@ public class SqlSecurityGate {
             if (select.getWithItemsList() != null) {
                 select.getWithItemsList().forEach(w -> validateSelect(w, allowedTables));
             }
-            return;
+            throw new BizException("不允许的查询结构: " + select.getClass().getSimpleName());
         }
         throw new BizException("不允许的 SQL 结构: " + node.getClass().getSimpleName());
     }
@@ -104,25 +131,49 @@ public class SqlSecurityGate {
         if (plain.getIntoTables() != null && !plain.getIntoTables().isEmpty()) {
             throw new BizException("不允许 SELECT INTO");
         }
+        if (plain.getIntoTempTable() != null) {
+            throw new BizException("不允许 SELECT INTO TEMP");
+        }
+        if (plain.getForUpdateTable() != null) {
+            throw new BizException("不允许 FOR UPDATE 加锁查询");
+        }
+        Set<String> scope = new HashSet<>(allowedTables);
         if (plain.getWithItemsList() != null) {
-            plain.getWithItemsList().forEach(w -> validateSelect(w, allowedTables));
+            for (WithItem withItem : plain.getWithItemsList()) {
+                if (withItem.getAlias() != null && withItem.getAlias().getName() != null) {
+                    scope.add(withItem.getAlias().getName().replace("\"", "").toLowerCase());
+                }
+            }
+            plain.getWithItemsList().forEach(w -> validateSelect(w, scope));
         }
-        validateFrom(plain.getFromItem(), allowedTables);
-        validateJoins(plain.getJoins(), allowedTables);
-        validateExpression(plain.getWhere(), allowedTables);
+        validateFrom(plain.getFromItem(), scope);
+        validateJoins(plain.getJoins(), scope);
+        validateExpression(plain.getWhere(), scope);
         if (plain.getGroupBy() != null) {
-            validateGroupBy(plain.getGroupBy(), allowedTables);
+            validateGroupBy(plain.getGroupBy(), scope);
         }
-        validateExpression(plain.getHaving(), allowedTables);
+        validateExpression(plain.getHaving(), scope);
         if (plain.getOrderByElements() != null) {
             for (OrderByElement ob : plain.getOrderByElements()) {
-                validateExpression(ob, allowedTables);
+                validateExpression(ob.getExpression(), scope);
             }
         }
         if (plain.getSelectItems() != null) {
             for (SelectItem<?> item : plain.getSelectItems()) {
-                validateExpression(item.getExpression(), allowedTables);
+                validateExpression(item.getExpression(), scope);
             }
+        }
+        if (plain.getDistinct() != null && plain.getDistinct().getOnSelectItems() != null) {
+            for (SelectItem<?> item : plain.getDistinct().getOnSelectItems()) {
+                validateExpression(item.getExpression(), scope);
+            }
+        }
+        if (plain.getLimit() != null) {
+            validateExpression(plain.getLimit().getRowCount(), scope);
+            validateExpression(plain.getLimit().getOffset(), scope);
+        }
+        if (plain.getOffset() != null) {
+            validateExpression(plain.getOffset().getOffset(), scope);
         }
     }
 
@@ -148,6 +199,8 @@ public class SqlSecurityGate {
             validateTableName(t.getName(), allowedTables);
         } else if (from instanceof Values) {
             throw new BizException("不允许 FROM VALUES");
+        } else {
+            throw new BizException("不允许的 FROM 结构: " + from.getClass().getSimpleName());
         }
     }
 
@@ -190,21 +243,51 @@ public class SqlSecurityGate {
             validateSelect(s, allowedTables);
             return;
         }
+        if (expr instanceof List<?> list) {
+            list.forEach(item -> validateExpression(item, allowedTables));
+            return;
+        }
         if (expr instanceof Expression e) {
-            e.accept(new ExpressionValidationVisitor());
+            e.accept(new ExpressionValidationVisitor(allowedTables));
         }
     }
 
-    /** 表达式遍历器：拒绝任何写操作/DDL 子结构 */
-    private static class ExpressionValidationVisitor extends net.sf.jsqlparser.expression.ExpressionVisitorAdapter {
+    /** 表达式遍历器：拒绝任何写操作/DDL 子结构；嵌套子查询仍走表白名单校验 */
+    private class ExpressionValidationVisitor extends net.sf.jsqlparser.expression.ExpressionVisitorAdapter {
+
+        private final Set<String> allowedTables;
+
+        ExpressionValidationVisitor(Set<String> allowedTables) {
+            this.allowedTables = allowedTables;
+        }
+
         @Override
         public void visit(net.sf.jsqlparser.expression.Function function) {
-            String name = function.getName() == null ? "" : function.getName().toLowerCase();
-            if (name.equals("pg_sleep") || name.equals("dblink")
-                    || name.equals("pg_read_file") || name.equals("lo_import") || name.equals("lo_export")) {
+            String name = function.getName() == null ? "" : function.getName().toLowerCase()
+                    .replace("\"", "").replace("`", "");
+            int dot = name.lastIndexOf('.');
+            if (dot >= 0) {
+                name = name.substring(dot + 1);
+            }
+            if (FORBIDDEN_FUNCTIONS.contains(name)) {
                 throw new BizException("不允许的函数: " + function.getName());
             }
             super.visit(function);
+        }
+
+        @Override
+        public void visit(ParenthesedSelect select) {
+            validateSelect(select, allowedTables);
+        }
+
+        @Override
+        public void visit(Select select) {
+            validateSelect(select, allowedTables);
+        }
+
+        @Override
+        public void visit(net.sf.jsqlparser.expression.operators.relational.ExistsExpression exists) {
+            validateExpression(exists.getRightExpression(), allowedTables);
         }
     }
 }

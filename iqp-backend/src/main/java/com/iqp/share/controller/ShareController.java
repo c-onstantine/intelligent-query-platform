@@ -1,6 +1,8 @@
 package com.iqp.share.controller;
 
+import com.iqp.chat.entity.ConversationEntity;
 import com.iqp.chat.entity.MessageEntity;
+import com.iqp.chat.mapper.ConversationMapper;
 import com.iqp.chat.mapper.MessageMapper;
 import com.iqp.chat.support.TraceContext;
 import com.iqp.common.api.R;
@@ -51,9 +53,11 @@ public class ShareController {
 
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final int TOKEN_BYTES = 16;
+    private static final int MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
     private final ShareLinkMapper shareLinkMapper;
     private final MessageMapper messageMapper;
+    private final ConversationMapper conversationMapper;
     private final SecurityQueryExecutor securityQueryExecutor;
     private final com.iqp.security.service.PermissionService permissionService;
     private final ChartImageRenderer chartImageRenderer;
@@ -74,10 +78,7 @@ public class ShareController {
     @Transactional
     public R<Map<String, Object>> create(@RequestBody @Valid CreateShareReq req) {
         Long userId = CurrentUser.require();
-        MessageEntity message = messageMapper.selectById(req.getMessageId());
-        if (message == null) {
-            throw new BizException(404, "消息不存在");
-        }
+        MessageEntity message = requireOwnedMessage(req.getMessageId());
         byte[] random = new byte[TOKEN_BYTES];
         RANDOM.nextBytes(random);
         ShareLinkEntity link = new ShareLinkEntity();
@@ -98,7 +99,6 @@ public class ShareController {
 
     /** 免登录读取分享（permitAll）：以创建人身份重跑消息 SQL（权限快照），不返回 SQL 明文 */
     @GetMapping("/share/{token}")
-    @Transactional
     public R<Map<String, Object>> read(@PathVariable String token) {
         ShareLinkEntity link = requireValidLink(token);
         MessageEntity message = messageMapper.selectById(link.getMessageId());
@@ -115,7 +115,6 @@ public class ShareController {
         out.put("chartConfig", parse(message.getChartConfig()));
         out.put("resultColumns", parse(message.getResultColumns()));
         out.put("rowCount", message.getRowCount());
-        out.put("sharedBy", link.getUserId());
         out.put("createdAt", message.getCreatedAt());
         out.put("executedAt", LocalDateTime.now());
         out.put("viewCount", (link.getViewCount() == null ? 0 : link.getViewCount()) + 1);
@@ -141,7 +140,9 @@ public class ShareController {
         }
 
         link.setViewCount((link.getViewCount() == null ? 0L : link.getViewCount()) + 1);
-        shareLinkMapper.updateById(link);
+        shareLinkMapper.update(null, new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<ShareLinkEntity>()
+                .eq(ShareLinkEntity::getId, link.getId())
+                .setSql("view_count = view_count + 1"));
         return R.ok(out);
     }
 
@@ -206,10 +207,7 @@ public class ShareController {
     /** 图表导出 PNG：前端 dataURL 落盘，返回外链 URL */
     @PostMapping("/messages/{id}/image")
     public R<Map<String, Object>> exportImage(@PathVariable Long id, @RequestBody Map<String, String> body) {
-        MessageEntity message = messageMapper.selectById(id);
-        if (message == null) {
-            throw new BizException(404, "消息不存在");
-        }
+        requireOwnedMessage(id);
         String dataUrl = body.get("image");
         if (dataUrl == null || dataUrl.isBlank()) {
             throw new BizException("缺少 image 数据");
@@ -226,6 +224,12 @@ public class ShareController {
         } catch (IllegalArgumentException e) {
             throw new BizException("图片数据非法");
         }
+        if (bytes.length > MAX_IMAGE_BYTES) {
+            throw new BizException("图片过大，最大支持 8MB");
+        }
+        if (!isPng(bytes)) {
+            throw new BizException("仅支持 PNG 图片");
+        }
         String fileName = "chart-" + UUID.randomUUID().toString().replace("-", "") + ".png";
         try {
             Path dir = Paths.get(properties.getExportDir()).toAbsolutePath().normalize();
@@ -237,6 +241,26 @@ public class ShareController {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("url", "/images/" + fileName);
         return R.ok(out);
+    }
+
+    private MessageEntity requireOwnedMessage(Long messageId) {
+        MessageEntity message = messageMapper.selectById(messageId);
+        if (message == null) {
+            throw new BizException(404, "消息不存在");
+        }
+        Long userId = CurrentUser.require();
+        ConversationEntity conversation = conversationMapper.selectById(message.getConversationId());
+        if (conversation == null || !userId.equals(conversation.getUserId())) {
+            throw new BizException(403, "消息不存在或无权限");
+        }
+        return message;
+    }
+
+    private static boolean isPng(byte[] bytes) {
+        return bytes.length >= 8
+                && (bytes[0] & 0xff) == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G'
+                && (bytes[4] & 0xff) == 0x0d && (bytes[5] & 0xff) == 0x0a
+                && (bytes[6] & 0xff) == 0x1a && (bytes[7] & 0xff) == 0x0a;
     }
 
     private List<Object> parseParams(String sqlParams) {

@@ -46,6 +46,8 @@ public class MessageEntity {
 
     private Long rowCount;
 
+    private Boolean truncated;
+
     private String summary;
 
     private String chartConfig;

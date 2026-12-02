@@ -97,6 +97,8 @@ public class SemanticModelController {
         private String rightColumn;
         /** LEFT / INNER */
         private String joinType;
+        /** MANY_TO_ONE / ONE_TO_MANY / ONE_TO_ONE（左模型 → 右模型），缺省 MANY_TO_ONE */
+        private String relationship;
     }
 
     @Data
@@ -417,8 +419,20 @@ public class SemanticModelController {
             e.setLeftColumn(j.getLeftColumn());
             e.setRightColumn(j.getRightColumn());
             e.setJoinType(j.getJoinType() == null ? "LEFT" : j.getJoinType());
+            e.setRelationship(normalizeRelationship(j.getRelationship()));
             joinMapper.insert(e);
         }
+    }
+
+    private String normalizeRelationship(String relationship) {
+        if (relationship == null || relationship.isBlank()) {
+            return "MANY_TO_ONE";
+        }
+        String value = relationship.toUpperCase().trim();
+        if (!"MANY_TO_ONE".equals(value) && !"ONE_TO_MANY".equals(value) && !"ONE_TO_ONE".equals(value)) {
+            throw new BizException("关联基数仅支持 MANY_TO_ONE / ONE_TO_MANY / ONE_TO_ONE");
+        }
+        return value;
     }
 
     private void replaceChildren(Long modelId, ModelSaveReq req) {

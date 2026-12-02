@@ -1,0 +1,3 @@
+ALTER TABLE sm_join ADD COLUMN IF NOT EXISTS relationship varchar(16) NOT NULL DEFAULT 'MANY_TO_ONE';
+
+ALTER TABLE message ADD COLUMN IF NOT EXISTS truncated boolean NOT NULL DEFAULT false;

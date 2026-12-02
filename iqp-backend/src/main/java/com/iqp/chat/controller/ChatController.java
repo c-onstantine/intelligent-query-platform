@@ -7,7 +7,10 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
+import org.springframework.security.core.context.SecurityContext;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.core.task.TaskExecutor;
 import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -19,8 +22,6 @@ import com.iqp.chat.service.ChatService;
 import com.iqp.chat.entity.ConversationEntity;
 import com.iqp.chat.mapper.ConversationMapper;
 import com.iqp.chat.entity.MessageEntity;
-import lombok.Data;
-import jakarta.validation.constraints.NotBlank;
 @RestController
 @RequestMapping("/api/v1/chat")
 @RequiredArgsConstructor
@@ -29,6 +30,9 @@ public class ChatController {
 
     private final ChatService chatService;
     private final ConversationMapper conversationMapper;
+
+    @jakarta.annotation.Resource(name = "chatStreamExecutor")
+    private TaskExecutor chatStreamExecutor;
 
     @Data
     public static class AskReq {
@@ -96,7 +100,24 @@ public class ChatController {
             throw new BizException("问题不能为空");
         }
         SseEmitter emitter = new SseEmitter(180000L);
-        chatService.askStream(id, req.getDatasourceId(), req.getQuestion(), emitter);
+        SecurityContext securityContext = SecurityContextHolder.getContext();
+        Long userId = CurrentUser.require();
+        try {
+            chatStreamExecutor.execute(() -> {
+                SecurityContextHolder.setContext(securityContext);
+                CurrentUser.set(userId);
+                try {
+                    chatService.askStream(id, req.getDatasourceId(), req.getQuestion(), emitter);
+                } catch (Throwable t) {
+                    emitter.completeWithError(t);
+                } finally {
+                    CurrentUser.clear();
+                    SecurityContextHolder.clearContext();
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            emitter.completeWithError(e);
+        }
         return emitter;
     }
 

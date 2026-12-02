@@ -28,13 +28,20 @@ public class TargetQueryExecutor {
         private List<String> columns = new ArrayList<>();
         private List<Map<String, Object>> rows = new ArrayList<>();
         private long rowCount;
+        private boolean truncated;
         private long elapsedMs;
     }
 
     public QueryResult execute(Long datasourceId, String sql, List<Object> params) {
+        return execute(datasourceId, sql, params, 0);
+    }
+
+    public QueryResult execute(Long datasourceId, String sql, List<Object> params, int fetchLimit) {
         JdbcTemplate template = new JdbcTemplate(poolManager.get(datasourceId));
         template.setQueryTimeout(properties.getSql().getQueryTimeoutSeconds());
-        template.setMaxRows((int) properties.getSql().getMaxRows());
+        int hardMax = (int) properties.getSql().getMaxRows();
+        int maxRows = fetchLimit > 0 ? Math.min(fetchLimit + 1, hardMax) : hardMax;
+        template.setMaxRows(maxRows);
 
         long start = System.currentTimeMillis();
         List<Map<String, Object>> raw = template.queryForList(sql, params != null ? params.toArray() : new Object[0]);
@@ -42,6 +49,10 @@ public class TargetQueryExecutor {
 
         QueryResult result = new QueryResult();
         result.setElapsedMs(elapsed);
+        if (fetchLimit > 0 && raw.size() > fetchLimit) {
+            raw = new ArrayList<>(raw.subList(0, fetchLimit));
+            result.setTruncated(true);
+        }
         if (raw.isEmpty()) {
             return result;
         }

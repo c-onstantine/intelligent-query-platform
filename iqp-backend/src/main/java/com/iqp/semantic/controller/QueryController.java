@@ -5,6 +5,7 @@ import com.iqp.common.api.R;
 import com.iqp.common.exception.BizException;
 import com.iqp.nl2sql.service.TargetQueryExecutor;
 import com.iqp.security.support.CurrentUser;
+import com.iqp.security.service.PermissionService;
 import com.iqp.security.service.SecurityQueryExecutor;
 import com.iqp.datasource.entity.DataSourceEntity;
 import com.iqp.datasource.mapper.DataSourceMapper;
@@ -36,6 +37,7 @@ public class QueryController {
     private final MetricQueryEngine queryEngine;
     private final SecurityQueryExecutor securityQueryExecutor;
     private final DataSourceMapper dataSourceMapper;
+    private final PermissionService permissionService;
 
     @Data
     public static class QueryBody {
@@ -52,8 +54,13 @@ public class QueryController {
         if (ds == null) {
             throw new BizException(404, "数据源不存在");
         }
+        Long userId = CurrentUser.require();
+        java.util.Set<Long> visible = permissionService.visibleDatasourceIds(userId);
+        if (visible != null && !visible.contains(body.getDatasourceId())) {
+            throw new BizException(403, "无该数据源权限");
+        }
         MetricQueryEngine.BuiltSql built = queryEngine.build(body.getDatasourceId(), body.getRequest());
-        TraceContext ctx = TraceContext.builder().userId(CurrentUser.require()).build();
+        TraceContext ctx = TraceContext.builder().userId(userId).build();
         TargetQueryExecutor.QueryResult result = securityQueryExecutor.execute(
                 ctx, body.getDatasourceId(), "SEMANTIC_TRIAL", built.sql(), built.params());
         return R.ok(Map.of(

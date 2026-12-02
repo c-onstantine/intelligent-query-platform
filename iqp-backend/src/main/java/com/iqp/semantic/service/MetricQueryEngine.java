@@ -188,7 +188,7 @@ public class MetricQueryEngine {
                 if (f == null || f.getDim() == null || f.getDim().isBlank()) {
                     continue;
                 }
-                filterRefs.put(f.getDim(), resolveDimRef(f.getDim().trim(), involved));
+                filterRefs.put(f.getDim().trim(), resolveDimRef(f.getDim().trim(), involved));
             }
         }
 
@@ -201,9 +201,23 @@ public class MetricQueryEngine {
             end = se[1];
         }
 
-        // 5. join 树（BFS 生成树 + alias 分配）
+        // 5. join 树（BFS 生成树 + alias 分配）+ 一对多放大校验
         String rootModelKey = resolved.get(0).mainModel();
-        JoinPlan plan = buildJoinPlan(rootModelKey, involved, qc);
+        JoinGraph graph = loadGraph(datasourceId);
+        JoinPlan plan = buildJoinPlan(rootModelKey, involved, qc, graph);
+        for (String modelKey : plan.aliases().keySet()) {
+            SemanticModelEntity joined = graph.byName().get(modelKey);
+            if (joined == null || !datasourceId.equals(joined.getDatasourceId())) {
+                throw new BizException("关联路径经过其它数据源的模型: " + modelKey);
+            }
+        }
+        Set<String> dimensionModels = new LinkedHashSet<>();
+        dimRefs.values().forEach(d -> dimensionModels.add(d.model()));
+        filterRefs.values().forEach(d -> dimensionModels.add(d.model()));
+        if (timeRef != null) {
+            dimensionModels.add(timeRef.model());
+        }
+        assertNoFanOut(plan, graph, resolved, dimensionModels);
 
         // 6. 生成 SQL
         List<Object> params = new ArrayList<>();
@@ -226,24 +240,24 @@ public class MetricQueryEngine {
             // 同环比一次只支持一个指标（build 入口已校验），其展示别名即 aliases 末位
             String metricAlias = dimAliases.get(dimAliases.size() - 1);
             StringBuilder sql = new StringBuilder("SELECT ");
-            List<String> cols = new ArrayList<>(dimAliases.subList(0, dimAliases.size() - 1));
+            List<String> dimAliasesOut = dimAliases.subList(0, dimAliases.size() - 1);
+            List<String> cols = new ArrayList<>();
+            for (String d : dimAliasesOut) {
+                cols.add("cur." + quoteDisplay(d, qc) + " AS " + quoteDisplay(d, qc));
+            }
             cols.add("cur." + quoteDisplay(metricAlias, qc) + " AS cur_value");
             cols.add("prev." + quoteDisplay(metricAlias, qc) + " AS prev_value");
             cols.add("(cur." + quoteDisplay(metricAlias, qc) + " - prev." + quoteDisplay(metricAlias, qc) + ") AS change_value");
-            cols.add("CASE WHEN COALESCE(prev." + quoteDisplay(metricAlias, qc) + ", 0) = 0 THEN NULL ELSE "
-                    + "(cur." + quoteDisplay(metricAlias, qc) + " - prev." + quoteDisplay(metricAlias, qc)
-                    + ") / prev." + quoteDisplay(metricAlias, qc) + " END AS change_rate");
+            cols.add("(CAST((" + "cur." + quoteDisplay(metricAlias, qc) + " - prev."
+                    + quoteDisplay(metricAlias, qc) + ") AS DECIMAL(38,10)) / NULLIF(prev."
+                    + quoteDisplay(metricAlias, qc) + ", 0)) AS change_rate");
             sql.append(String.join(", ", cols));
             sql.append(" FROM (").append(curInner.sql()).append(") cur LEFT JOIN (").append(prevInner.sql()).append(") prev ON ");
-            if (dimAliases.isEmpty()) {
-                sql.append("1=1");
-            } else {
-                List<String> on = new ArrayList<>();
-                for (String d : dimAliases.subList(0, dimAliases.size() - 1)) {
-                    on.add("cur." + quoteDisplay(d, qc) + " = prev." + quoteDisplay(d, qc));
-                }
-                sql.append(String.join(" AND ", on));
+            List<String> on = new ArrayList<>();
+            for (String d : dimAliases.subList(0, dimAliases.size() - 1)) {
+                on.add("cur." + quoteDisplay(d, qc) + " = prev." + quoteDisplay(d, qc));
             }
+            sql.append(on.isEmpty() ? "1=1" : String.join(" AND ", on));
             sql.append(" LIMIT ").append(limit);
             List<String> output = new ArrayList<>(dimAliases.subList(0, dimAliases.size() - 1));
             output.addAll(List.of("cur_value", "prev_value", "change_value", "change_rate"));
@@ -445,6 +459,10 @@ public class MetricQueryEngine {
             return aggOpen + " WHEN " + cond + " THEN " + col + " END)";
         }
         if (expr instanceof Expr.Binary b) {
+            if ("/".equals(b.op())) {
+                return "(CAST(" + emit(b.left(), plan, qc, params) + " AS DECIMAL(38,10)) / NULLIF("
+                        + emit(b.right(), plan, qc, params) + ", 0))";
+            }
             return "(" + emit(b.left(), plan, qc, params) + " " + b.op() + " " + emit(b.right(), plan, qc, params) + ")";
         }
         if (expr instanceof Expr.Call c) {
@@ -454,6 +472,11 @@ public class MetricQueryEngine {
     }
 
     // ==================== 指标解析 ====================
+
+    /** 保存期静态校验：按查询时同一套解析逻辑检查类型、引用、度量与循环引用 */
+    public void validateResolvable(String metricName) {
+        resolveMetric(metricName, new LinkedHashSet<>());
+    }
 
     private ResolvedMetric resolveMetric(String name, Set<String> path) {
         if (!path.add(name)) {
@@ -470,7 +493,7 @@ public class MetricQueryEngine {
             }
             return switch (metric.getMetricType()) {
                 case "SIMPLE" -> resolveSimple(metric);
-                case "RATIO" -> resolveRatio(metric);
+                case "RATIO" -> resolveRatio(metric, path);
                 case "DERIVED" -> resolveDerived(metric, path);
                 default -> throw new BizException("非法指标类型: " + metric.getMetricType());
             };
@@ -487,13 +510,13 @@ public class MetricQueryEngine {
         return new ResolvedMetric(metric.getName(), metric.getLabel(), modelKey, Set.of(modelKey), expr);
     }
 
-    private ResolvedMetric resolveRatio(MetricEntity metric) {
+    private ResolvedMetric resolveRatio(MetricEntity metric, Set<String> path) {
         MetricEntity numRef = findMetricByName(metric.getNumeratorMeasure());
         MetricEntity denRef = findMetricByName(metric.getDenominatorMeasure());
         if (numRef != null && denRef != null) {
             // 新语义：分子分母引用指标（dbt ratio 风格），各自可带口径筛选
-            ResolvedMetric num = resolveMetric(numRef.getName(), new LinkedHashSet<>());
-            ResolvedMetric den = resolveMetric(denRef.getName(), new LinkedHashSet<>());
+            ResolvedMetric num = resolveMetric(numRef.getName(), path);
+            ResolvedMetric den = resolveMetric(denRef.getName(), path);
             Expr numExpr = withFilters(num.expr(), numRef.getName(),
                     parseSideFilters(metric.getNumeratorFilters(), numRef));
             Expr denExpr = withFilters(den.expr(), denRef.getName(),
@@ -501,17 +524,16 @@ public class MetricQueryEngine {
             Set<String> models = new LinkedHashSet<>(num.models());
             models.addAll(den.models());
             return new ResolvedMetric(metric.getName(), metric.getLabel(), num.mainModel(), models,
-                    new Expr.Binary("/", numExpr, new Expr.Call("NULLIF", denExpr, "0")));
+                    new Expr.Binary("/", numExpr, denExpr));
         }
         // 旧语义（存量兼容）：模型内度量 + 共享口径筛选
         String modelKey = requireModel(metric.getModelId()).getName();
         SmMeasureEntity num = requireMeasure(modelKey, metric.getNumeratorMeasure());
         SmMeasureEntity den = requireMeasure(modelKey, metric.getDenominatorMeasure());
         List<Filter> filters = parseMetricFilters(metric, modelKey);
-        // 分母为 0 → 结果为 NULL（NULLIF 保护，避免 SQL 除零异常）
         Expr expr = new Expr.Binary("/",
                 measureExpr(modelKey, num, filters),
-                new Expr.Call("NULLIF", measureExpr(modelKey, den, filters), "0"));
+                measureExpr(modelKey, den, filters));
         return new ResolvedMetric(metric.getName(), metric.getLabel(), modelKey, Set.of(modelKey), expr);
     }
 
@@ -543,6 +565,12 @@ public class MetricQueryEngine {
     private List<Filter> parseSideFilters(String json, MetricEntity refMetric) {
         if (json == null || json.isBlank()) {
             return List.of();
+        }
+        if (!"SIMPLE".equals(refMetric.getMetricType())) {
+            throw new BizException("被引用指标 " + refMetric.getName() + " 不是 SIMPLE 指标，不能附加口径筛选，请改用 DERIVED 组合");
+        }
+        if (refMetric.getModelId() == null) {
+            throw new BizException("被引用指标 " + refMetric.getName() + " 未绑定模型，无法附加口径筛选");
         }
         List<Filter> filters = parseFilterJson(json, "RATIO 口径筛选");
         SemanticModelEntity model = requireModel(refMetric.getModelId());
@@ -688,7 +716,11 @@ public class MetricQueryEngine {
 
     // ==================== join 树（BFS 生成树） ====================
 
-    private record JoinPlan(Map<String, String> aliases, String fromClause) {
+    private record JoinGraph(Map<Long, SemanticModelEntity> byId, Map<String, SemanticModelEntity> byName,
+                             Map<Long, List<SmJoinEntity>> adjacency) {
+    }
+
+    private record JoinPlan(Map<String, String> aliases, String fromClause, List<SmJoinEntity> edges) {
         String aliasOf(String modelKey) {
             String alias = aliases.get(modelKey);
             if (alias == null) {
@@ -698,80 +730,190 @@ public class MetricQueryEngine {
         }
     }
 
-    private JoinPlan buildJoinPlan(String rootModelKey, Set<String> involved, String qc) {
+    private JoinGraph loadGraph(Long datasourceId) {
         Map<Long, SemanticModelEntity> byId = new HashMap<>();
         Map<String, SemanticModelEntity> byName = new HashMap<>();
-        modelMapper.selectList(null).forEach(m -> {
+        modelMapper.selectList(new LambdaQueryWrapper<SemanticModelEntity>()
+                .eq(SemanticModelEntity::getDatasourceId, datasourceId)).forEach(m -> {
             byId.put(m.getId(), m);
             byName.put(m.getName(), m);
         });
-        SemanticModelEntity root = byName.get(rootModelKey);
-        if (root == null) {
-            throw new BizException(404, "模型不存在: " + rootModelKey);
-        }
         Map<Long, List<SmJoinEntity>> adjacency = new HashMap<>();
         joinMapper.selectList(null).forEach(j -> {
+            if (!byId.containsKey(j.getLeftModelId()) || !byId.containsKey(j.getRightModelId())) {
+                return;
+            }
             adjacency.computeIfAbsent(j.getLeftModelId(), k -> new ArrayList<>()).add(j);
             adjacency.computeIfAbsent(j.getRightModelId(), k -> new ArrayList<>()).add(j);
         });
+        return new JoinGraph(byId, byName, adjacency);
+    }
+
+    private JoinPlan buildJoinPlan(String rootModelKey, Set<String> involved, String qc, JoinGraph graph) {
+        SemanticModelEntity root = graph.byName().get(rootModelKey);
+        if (root == null) {
+            throw new BizException(404, "模型不存在: " + rootModelKey);
+        }
         Set<Long> required = new LinkedHashSet<>();
         for (String key : involved) {
-            SemanticModelEntity m = byName.get(key);
+            SemanticModelEntity m = graph.byName().get(key);
             if (m == null) {
                 throw new BizException(404, "模型不存在: " + key);
             }
             required.add(m.getId());
         }
         required.add(root.getId());
-        Set<Long> remaining = new LinkedHashSet<>(required);
-        remaining.remove(root.getId());
 
-        Map<String, String> aliases = new LinkedHashMap<>();
-        // 根表必须带上别名 t0：下方所有列引用（度量/维度/时间/筛选）都用 t0.xxx，缺别名即语法错误
-        StringBuilder from = new StringBuilder(tableRef(root, qc) + " t0");
-        aliases.put(root.getName(), "t0");
+        Map<Long, SmJoinEntity> parentEdge = new HashMap<>();
+        Map<Long, Long> parentNode = new HashMap<>();
         Set<Long> visited = new HashSet<>();
-        visited.add(root.getId());
+        List<Long> order = new ArrayList<>();
         Deque<Long> queue = new ArrayDeque<>();
+        visited.add(root.getId());
+        order.add(root.getId());
         queue.add(root.getId());
-        int seq = 0;
-        while (!queue.isEmpty() && !remaining.isEmpty()) {
+        while (!queue.isEmpty()) {
             Long cur = queue.poll();
-            for (SmJoinEntity edge : adjacency.getOrDefault(cur, List.of())) {
+            for (SmJoinEntity edge : graph.adjacency().getOrDefault(cur, List.of())) {
                 Long other = edge.getLeftModelId().equals(cur) ? edge.getRightModelId() : edge.getLeftModelId();
-                if (visited.contains(other)) {
+                if (!visited.add(other)) {
                     continue;
                 }
-                visited.add(other);
-                seq++;
+                parentEdge.put(other, edge);
+                parentNode.put(other, cur);
+                order.add(other);
                 queue.add(other);
-                SemanticModelEntity otherModel = byId.get(other);
-                aliases.put(otherModel.getName(), "t" + seq);
-                SemanticModelEntity leftModel = byId.get(edge.getLeftModelId());
-                SemanticModelEntity rightModel = byId.get(edge.getRightModelId());
-                String type = "INNER".equalsIgnoreCase(edge.getJoinType()) ? "INNER JOIN" : "LEFT JOIN";
-                from.append(" ").append(type).append(" ").append(tableRef(rightModel, qc))
-                        .append(" ").append(aliases.get(rightModel.getName()))
-                        .append(" ON ").append(aliases.get(leftModel.getName())).append(".")
-                        .append(q(edge.getLeftColumn(), qc))
-                        .append(" = ").append(aliases.get(rightModel.getName())).append(".")
-                        .append(q(edge.getRightColumn(), qc));
-                remaining.remove(other);
-                if (remaining.isEmpty()) {
-                    break;
-                }
             }
         }
-        if (!remaining.isEmpty()) {
-            List<String> missing = new ArrayList<>();
-            remaining.forEach(id -> {
-                SemanticModelEntity m = byId.get(id);
+        List<String> missing = new ArrayList<>();
+        for (Long id : required) {
+            if (!visited.contains(id)) {
+                SemanticModelEntity m = graph.byId().get(id);
                 missing.add(m == null ? String.valueOf(id) : m.getName());
-            });
+            }
+        }
+        if (!missing.isEmpty()) {
             throw new BizException("模型 " + String.join("、", missing) + " 与 " + root.getName()
                     + " 之间未定义关联（请在语义模型中配置 join）");
         }
-        return new JoinPlan(aliases, from.toString());
+
+        Set<Long> needed = new LinkedHashSet<>();
+        needed.add(root.getId());
+        for (Long id : required) {
+            Long cur = id;
+            while (cur != null && needed.add(cur)) {
+                cur = parentNode.get(cur);
+            }
+        }
+
+        Map<String, String> aliases = new LinkedHashMap<>();
+        StringBuilder from = new StringBuilder(tableRef(root, qc) + " t0");
+        aliases.put(root.getName(), "t0");
+        List<SmJoinEntity> usedEdges = new ArrayList<>();
+        int seq = 0;
+        for (Long id : order) {
+            if (id.equals(root.getId()) || !needed.contains(id)) {
+                continue;
+            }
+            SmJoinEntity edge = parentEdge.get(id);
+            Long parentId = parentNode.get(id);
+            SemanticModelEntity model = graph.byId().get(id);
+            SemanticModelEntity parent = graph.byId().get(parentId);
+            if (edge == null || model == null || parent == null) {
+                throw new BizException("关联关系不完整，无法构建查询计划");
+            }
+            String alias = "t" + (++seq);
+            aliases.put(model.getName(), alias);
+            String type = "INNER".equalsIgnoreCase(edge.getJoinType()) ? "INNER JOIN" : "LEFT JOIN";
+            String parentAlias = aliases.get(parent.getName());
+            String leftAlias = edge.getLeftModelId().equals(parentId) ? parentAlias : alias;
+            String rightAlias = edge.getLeftModelId().equals(parentId) ? alias : parentAlias;
+            from.append(" ").append(type).append(" ").append(tableRef(model, qc)).append(" ").append(alias)
+                    .append(" ON ").append(leftAlias).append(".").append(q(edge.getLeftColumn(), qc))
+                    .append(" = ").append(rightAlias).append(".").append(q(edge.getRightColumn(), qc));
+            usedEdges.add(edge);
+        }
+        return new JoinPlan(aliases, from.toString(), usedEdges);
+    }
+
+    /** 聚合前校验：指标模型到维度/其它指标模型的路径不能经过「一对多」方向，否则 SUM/COUNT 会被重复累加 */
+    private void assertNoFanOut(JoinPlan plan, JoinGraph graph, List<ResolvedMetric> metrics,
+                                Set<String> dimensionModels) {
+        Set<String> measureModels = new LinkedHashSet<>();
+        for (ResolvedMetric m : metrics) {
+            measureModels.addAll(m.models());
+        }
+        List<String> targets = new ArrayList<>(dimensionModels);
+        targets.addAll(measureModels);
+        for (String from : measureModels) {
+            for (String to : targets) {
+                if (from.equals(to)) {
+                    continue;
+                }
+                SmJoinEntity edge = toManyEdge(plan, graph, from, to);
+                if (edge != null) {
+                    throw new BizException("指标模型 " + from + " 到 " + to
+                            + " 的关联路径方向为一对多，直接聚合会重复计数；请检查语义模型中的关联基数（relationship），"
+                            + "或在多端模型上定义度量");
+                }
+            }
+        }
+    }
+
+    private SmJoinEntity toManyEdge(JoinPlan plan, JoinGraph graph, String from, String to) {
+        SemanticModelEntity start = graph.byName().get(from);
+        SemanticModelEntity end = graph.byName().get(to);
+        if (start == null || end == null) {
+            return null;
+        }
+        Map<Long, List<SmJoinEntity>> tree = new HashMap<>();
+        for (SmJoinEntity e : plan.edges()) {
+            tree.computeIfAbsent(e.getLeftModelId(), k -> new ArrayList<>()).add(e);
+            tree.computeIfAbsent(e.getRightModelId(), k -> new ArrayList<>()).add(e);
+        }
+        Map<Long, Long> parent = new HashMap<>();
+        Map<Long, SmJoinEntity> edgeOf = new HashMap<>();
+        Set<Long> seen = new HashSet<>();
+        Deque<Long> queue = new ArrayDeque<>();
+        seen.add(start.getId());
+        queue.add(start.getId());
+        while (!queue.isEmpty() && !seen.contains(end.getId())) {
+            Long cur = queue.poll();
+            for (SmJoinEntity e : tree.getOrDefault(cur, List.of())) {
+                Long other = e.getLeftModelId().equals(cur) ? e.getRightModelId() : e.getLeftModelId();
+                if (!seen.add(other)) {
+                    continue;
+                }
+                parent.put(other, cur);
+                edgeOf.put(other, e);
+                queue.add(other);
+            }
+        }
+        if (!seen.contains(end.getId())) {
+            return null;
+        }
+        SmJoinEntity hit = null;
+        Long cur = end.getId();
+        while (!cur.equals(start.getId())) {
+            SmJoinEntity e = edgeOf.get(cur);
+            Long p = parent.get(cur);
+            if (e == null || p == null) {
+                return null;
+            }
+            if (isToMany(e, p)) {
+                hit = e;
+            }
+            cur = p;
+        }
+        return hit;
+    }
+
+    private boolean isToMany(SmJoinEntity edge, Long fromId) {
+        String rel = edge.getRelationship() == null ? "MANY_TO_ONE" : edge.getRelationship().toUpperCase();
+        if (edge.getLeftModelId().equals(fromId)) {
+            return "ONE_TO_MANY".equals(rel);
+        }
+        return "MANY_TO_ONE".equals(rel);
     }
 
     /** 模型 → "schema"."table"（标识符过白名单校验，引号字符由调用方传入） */

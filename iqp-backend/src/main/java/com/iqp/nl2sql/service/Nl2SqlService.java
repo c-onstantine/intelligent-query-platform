@@ -70,6 +70,7 @@ public class Nl2SqlService {
         private String sql;
         private List<Object> params = new ArrayList<>();
         private List<TableMetaEntity> usedTables = new ArrayList<>();
+        private int fetchLimit;
         private int inputTokens;
         private int outputTokens;
     }
@@ -131,7 +132,11 @@ public class Nl2SqlService {
         int maxRetry = properties.getLlm().getMaxRetry();
         while (true) {
             try {
-                gr.setSql(securityGate.sanitize(sql, allowedTables));
+                String safeSql = securityGate.sanitize(sql, allowedTables);
+                com.iqp.nl2sql.support.RowLimitPlanner.Plan limited =
+                        com.iqp.nl2sql.support.RowLimitPlanner.apply(safeSql, properties.getSql().getDetailRowLimit());
+                gr.setSql(limited.sql());
+                gr.setFetchLimit(limited.fetchLimit());
                 return gr;
             } catch (BizException e) {
                 if (retry >= maxRetry) {

@@ -93,11 +93,14 @@
             <template #cell-joinType="{ row }">
               <AppSelect v-model="row.joinType" :options="joinTypeOptions" size="small" :clearable="false" />
             </template>
+            <template #cell-relationship="{ row }">
+              <AppSelect v-model="row.relationship" :options="relationshipOptions" size="small" :clearable="false" />
+            </template>
             <template #actions="{ index }">
               <TableAction type="danger" @click="form.joins.splice(index, 1)">删除</TableAction>
             </template>
           </DataTable>
-          <AppButton class="btn-add-row mt8" @click="addRow(form.joins, { rightModelId: null, leftColumn: '', rightColumn: '', joinType: 'LEFT' })">＋ 添加关联</AppButton>
+          <AppButton class="btn-add-row mt8" @click="addRow(form.joins, { rightModelId: null, leftColumn: '', rightColumn: '', joinType: 'LEFT', relationship: 'MANY_TO_ONE' })">＋ 添加关联</AppButton>
         </template>
         <el-empty v-else description="选择左侧模型，或从表生成模型" />
       </AdminCard>
@@ -180,7 +183,8 @@ const joinColumns = [
   { key: 'rightModelId', label: '目标模型', minWidth: 170, slot: 'rightModelId' },
   { key: 'leftColumn', label: '本方字段', minWidth: 110, slot: 'leftColumn', headerTip: '本模型的关联字段，与对方模型的字段做关联' },
   { key: 'rightColumn', label: '对方字段', minWidth: 110, slot: 'rightColumn', headerTip: '目标模型的关联字段' },
-  { key: 'joinType', label: '关联方式', width: 110, slot: 'joinType', headerTip: '左连接=保留本模型全部行；内连接=只保留双方都能匹配的行' }
+  { key: 'joinType', label: '关联方式', width: 110, slot: 'joinType', headerTip: '左连接=保留本模型全部行；内连接=只保留双方都能匹配的行' },
+  { key: 'relationship', label: '基数', width: 110, slot: 'relationship', headerTip: '本方 : 对方。订单→客户为多对一；订单→订单明细为一对多' }
 ]
 
 const dimTypeOptions = [
@@ -191,6 +195,11 @@ const aggSelectOptions = aggOptions
 const joinTypeOptions = [
   { label: '左连接', value: 'LEFT' },
   { label: '内连接', value: 'INNER' }
+]
+const relationshipOptions = [
+  { label: '多对一', value: 'MANY_TO_ONE' },
+  { label: '一对多', value: 'ONE_TO_MANY' },
+  { label: '一对一', value: 'ONE_TO_ONE' }
 ]
 
 const currentDsName = computed(() => {
@@ -275,7 +284,7 @@ async function onSelect(row) {
     enabled: detail.model.enabled,
     dimensions: (detail.dimensions || []).map(d => ({ ...d })),
     measures: (detail.measures || []).map(m => ({ ...m })),
-    joins: (detail.joins || []).map(j => ({ ...j }))
+    joins: (detail.joins || []).map(j => ({ ...j, relationship: j.relationship || 'MANY_TO_ONE' }))
   }
   await loadTableColumns(form.value.tableMetaId)
 }
