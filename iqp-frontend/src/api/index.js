@@ -16,6 +16,7 @@ export const syncDataSource = (id) => http.post(`/datasources/${id}/sync`)
 
 // 表结构
 export const listTables = (params) => http.get('/tables', { params })
+export const countTables = (params) => http.get('/tables/count', { params })
 export const getTable = (id) => http.get(`/tables/${id}`)
 export const updateTable = (id, data) => http.put(`/tables/${id}`, data)
 export const updateTableColumns = (id, columns) => http.put(`/tables/${id}/columns`, columns)

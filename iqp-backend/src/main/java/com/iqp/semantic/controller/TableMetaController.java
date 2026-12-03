@@ -88,6 +88,14 @@ public class TableMetaController {
         return R.ok(result);
     }
 
+    /** 表数量统计：只按数据源过滤，不受关键字/主题等筛选影响，供列表页展示总数 */
+    @GetMapping("/count")
+    public R<Long> count(@RequestParam(required = false) Long datasourceId) {
+        long total = tableMetaMapper.selectCount(new LambdaQueryWrapper<TableMetaEntity>()
+                .eq(datasourceId != null, TableMetaEntity::getDatasourceId, datasourceId));
+        return R.ok(total);
+    }
+
     @GetMapping("/{id}")
     public R<Map<String, Object>> detail(@PathVariable Long id) {
         TableMetaEntity table = require(id);

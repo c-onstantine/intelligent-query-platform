@@ -1,8 +1,13 @@
 <template>
   <div>
     <AdminCard title="表结构列表">
+      <template #actions>
+        <el-tooltip :content="countTip" placement="left">
+          <span><StatusTag type="info" :text="countText" /></span>
+        </el-tooltip>
+      </template>
       <FilterBar>
-        <DataSourceSelect v-model="query.datasourceId" placeholder="按数据源筛选" width="200px" @change="load" />
+        <DataSourceSelect v-model="query.datasourceId" placeholder="按数据源筛选" width="200px" @change="reload" />
         <AppInput v-model="query.keyword" placeholder="表名关键字" width="200px" @keyup.enter="load" @clear="load" />
         <AppButton type="primary" @click="load">查询</AppButton>
         <AppButton @click="reset">重置</AppButton>
@@ -76,11 +81,11 @@
 </template>
 
 <script setup>
-import { ref, onMounted, reactive } from 'vue'
+import { ref, onMounted, reactive, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import { ArrowDown } from '@element-plus/icons-vue'
 import {
-  listTables, getTable, updateTable, updateTableColumns
+  listTables, countTables, getTable, updateTable, updateTableColumns
 } from '@/api'
 import { useDataSources } from '@/composables/useDataSources'
 import AdminCard from '@/components/common/AdminCard.vue'
@@ -88,8 +93,9 @@ import DataSourceSelect from '@/components/business/DataSourceSelect.vue'
 import { AppButton, AppInput, AppSelect, DataTable, TableAction, StatusTag, FilterBar } from '@/components/base'
 
 const list = ref([])
-const { ensureLoaded } = useDataSources()
+const { ensureLoaded, nameOf } = useDataSources()
 const advancedOpen = ref(false)
+const tableTotal = ref(null)
 const query = reactive({
   datasourceId: null, keyword: '', businessName: '', topic: '', chatEnabled: null, synced: null
 })
@@ -112,7 +118,6 @@ const syncedOptions = [
 ]
 
 const columns = [
-  { prop: 'id', label: '编号', width: 60, align: 'center' },
   { prop: 'tableLabel', label: '表名', minWidth: 200, showOverflowTooltip: true },
   { prop: 'businessName', label: '业务名称', minWidth: 140, showOverflowTooltip: true },
   { prop: 'topic', label: '主题', width: 120, showOverflowTooltip: true },
@@ -135,9 +140,18 @@ const roleOptions = [
   { label: '主键', value: 'ID' }
 ]
 
+const countText = computed(() => (
+  tableTotal.value == null ? '统计中…' : `共 ${tableTotal.value} 张表`
+))
+
+const countTip = computed(() => {
+  const scope = query.datasourceId ? nameOf(query.datasourceId) : '全部数据源'
+  return `${scope}的表总数，不受关键字等筛选条件影响`
+})
+
 onMounted(async () => {
   await ensureLoaded()
-  await load()
+  await reload()
 })
 
 async function load() {
@@ -157,6 +171,17 @@ async function load() {
   }))
 }
 
+/** 表总数只随数据源变化，与关键字/主题等筛选条件无关 */
+async function loadCount() {
+  const params = {}
+  if (query.datasourceId) params.datasourceId = query.datasourceId
+  tableTotal.value = (await countTables(params)) ?? 0
+}
+
+function reload() {
+  return Promise.all([load(), loadCount()])
+}
+
 function reset() {
   query.datasourceId = null
   query.keyword = ''
@@ -164,7 +189,7 @@ function reset() {
   query.topic = ''
   query.chatEnabled = null
   query.synced = null
-  load()
+  reload()
 }
 
 async function openDetail(row) {
