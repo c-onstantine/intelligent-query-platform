@@ -249,7 +249,12 @@ public class MetricQueryEngine {
         }
         DimRef timeRef = null;
         if (req.getTimeDim() != null && !req.getTimeDim().isBlank()) {
-            timeRef = resolveDimRef(req.getTimeDim().trim(), involved);
+            try {
+                timeRef = resolveDimRef(req.getTimeDim().trim(), involved);
+            } catch (BizException e) {
+                // 跨模型场景：时间维度可能只在 Join 目标模型中（如 order_items 查询时 order_date 在 orders 模型）
+                timeRef = resolveDimRefInDatasource(req.getTimeDim().trim(), datasourceId);
+            }
         } else {
             String rootModel = resolved.get(0).mainModel();
             SemanticModelEntity root = requireModelByName(rootModel);
@@ -303,6 +308,9 @@ public class MetricQueryEngine {
 
         // 5. join 树（BFS 生成树 + alias 分配）+ 一对多放大校验
         String rootModelKey = resolved.get(0).mainModel();
+        if (timeRef != null) {
+            involved.add(timeRef.model());
+        }
         JoinGraph graph = loadGraph(datasourceId);
         JoinPlan plan = buildJoinPlan(rootModelKey, involved, qc, graph);
         for (String modelKey : plan.aliases().keySet()) {
@@ -527,7 +535,7 @@ public class MetricQueryEngine {
             String col = dimColumnExpr(dr, plan, qc, params);
             selects.add(col + " AS " + quoteDisplay(alias, qc));
             aliases.add(alias);
-            groups.add(quoteDisplay(alias, qc));
+            groups.add(String.valueOf(selects.size()));
         }
         for (ResolvedMetric m : resolved) {
             // 输出列用指标业务名（中文），重名/非法回退指标名
@@ -1050,6 +1058,38 @@ public class MetricQueryEngine {
             throw new BizException(404, "维度不存在: " + ref + "（若属于其它模型请用 模型名.维度名 引用）");
         }
         throw new BizException("维度 " + ref + " 存在于多个模型（" + String.join("、", hits) + "），请用 模型名.维度名 指定");
+    }
+
+    /** 跨模型兜底：在同数据源全部模型中搜索维度（用于 timeDim 跨模型场景） */
+    private DimRef resolveDimRefInDatasource(String ref, Long datasourceId) {
+        BuildContext ctx = ctx();
+        if (ref.contains(".")) {
+            String modelKey = ref.substring(0, ref.indexOf('.'));
+            String dim = ref.substring(ref.indexOf('.') + 1);
+            SemanticModelEntity model = ctx.modelByName.get(modelKey);
+            if (model == null) {
+                throw new BizException(404, "维度不存在: " + ref + "（模型 " + modelKey + " 不存在）");
+            }
+            requireDimension(model, dim);
+            return new DimRef(modelKey, dim);
+        }
+        List<String> hits = new ArrayList<>();
+        for (Map.Entry<String, SemanticModelEntity> entry : ctx.modelByName.entrySet()) {
+            SemanticModelEntity model = entry.getValue();
+            if (!datasourceId.equals(model.getDatasourceId())) {
+                continue;
+            }
+            if (dimensionExists(model, ref)) {
+                hits.add(entry.getKey());
+            }
+        }
+        if (hits.isEmpty()) {
+            throw new BizException(404, "维度不存在: " + ref + "（若属于其它模型请用 模型名.维度名 引用）");
+        }
+        if (hits.size() > 1) {
+            throw new BizException("维度 " + ref + " 存在于多个模型（" + String.join("、", hits) + "），请用 模型名.维度名 指定");
+        }
+        return new DimRef(hits.get(0), ref);
     }
 
     private String dimAlias(String ref) {

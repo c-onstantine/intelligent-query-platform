@@ -143,7 +143,8 @@ public class DynamicDataSourceManager {
         String base = com.iqp.common.db.DialectHints.jdbcProtocol(dbType)
                 + host + ":" + port + "/" + databaseName;
         if (jdbcParams != null && !jdbcParams.isBlank()) {
-            base += "?" + jdbcParams;
+            String params = jdbcParams.startsWith("?") ? jdbcParams.substring(1) : jdbcParams;
+            base += "?" + params;
         }
         return base;
     }
