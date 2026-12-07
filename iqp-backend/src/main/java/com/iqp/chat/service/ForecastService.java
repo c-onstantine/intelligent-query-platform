@@ -44,8 +44,17 @@ public class ForecastService {
 
     public Map<String, Object> forecast(TraceContext ctx, Long datasourceId, String metricName, int horizonDays) {
         int horizon = Math.max(1, Math.min(horizonDays, MAX_HORIZON_DAYS));
-        MetricEntity metric = metricMapper.selectOne(new LambdaQueryWrapper<MetricEntity>()
-                .eq(MetricEntity::getName, metricName).last("LIMIT 1"));
+        LambdaQueryWrapper<MetricEntity> metricWrapper = new LambdaQueryWrapper<MetricEntity>()
+                .eq(MetricEntity::getName, metricName);
+        if (datasourceId != null) {
+            metricWrapper.eq(MetricEntity::getDatasourceId, datasourceId);
+        }
+        MetricEntity metric = metricMapper.selectOne(metricWrapper.last("LIMIT 1"));
+        if (metric == null && datasourceId != null) {
+            metric = metricMapper.selectOne(new LambdaQueryWrapper<MetricEntity>()
+                    .eq(MetricEntity::getName, metricName)
+                    .isNull(MetricEntity::getDatasourceId).last("LIMIT 1"));
+        }
         if (metric == null || metric.getEnabled() == null || metric.getEnabled() != 1) {
             throw new BizException("指标不存在或已停用: " + metricName);
         }
@@ -60,16 +69,27 @@ public class ForecastService {
         request.setMetrics(List.of(metricName));
         request.setDimensions(List.of(model.getDefaultTimeDim()));
         request.setTimeRange(newRange(today.minusDays(historyDays), today));
+        // 日粒度：时间维度带时分秒时也按天聚合，避免一天多行/逐笔明细污染回归输入
+        request.setGranularity("day");
         request.setLimit(historyDays + 1);
         MetricQueryEngine.BuiltSql built = metricQueryEngine.build(datasourceId, request);
         com.iqp.nl2sql.service.TargetQueryExecutor.QueryResult executed =
                 securityQueryExecutor.execute(ctx, datasourceId, "SEMANTIC", built.sql(), built.params());
 
+        // 语义层输出列用的是业务名（如「下单日期」「实付销售额」），必须按实际别名取值，
+        // 否则 row.get(物理列名) 恒为 null，会把有数据的序列误判成“0 天”
+        List<String> aliases = built.outputColumns();
+        if (aliases.size() < 2) {
+            throw new BizException("预测查询缺少时间列或指标列，无法预测");
+        }
+        String timeColumn = aliases.get(0);
+        String valueColumn = aliases.get(aliases.size() - 1);
+
         List<LocalDate> dates = new ArrayList<>();
         List<Double> values = new ArrayList<>();
         for (Map<String, Object> row : executed.getRows()) {
-            Object dateValue = row.get(model.getDefaultTimeDim());
-            Object metricValue = row.get(metricName);
+            Object dateValue = cell(row, timeColumn, model.getDefaultTimeDim());
+            Object metricValue = cell(row, valueColumn, metricName);
             LocalDate date = parseDate(dateValue);
             if (date == null || metricValue == null) {
                 continue;
@@ -143,12 +163,16 @@ public class ForecastService {
         }
         List<Map<String, Object>> forecast = new ArrayList<>();
         LocalDate lastDate = dates.get(n - 1);
+        // 预测起点对齐到「今天」：库内数据可能滞后若干天，未来 N 天应是明天起算，而不是库尾日期起算
+        LocalDate anchor = lastDate.isAfter(LocalDate.now()) ? lastDate : LocalDate.now();
+        long gapDays = java.time.temporal.ChronoUnit.DAYS.between(lastDate, anchor);
         for (int k = 1; k <= horizon; k++) {
-            double pred = intercept + slope * (n - 1 + k) + bias;
+            long offset = gapDays + k;
+            double pred = intercept + slope * (n - 1 + offset) + bias;
             double lower = Math.max(0, pred - Z_80 * sigma);
             double upper = pred + Z_80 * sigma;
             Map<String, Object> point = new LinkedHashMap<>();
-            point.put("date", lastDate.plusDays(k).toString());
+            point.put("date", anchor.plusDays(k).toString());
             point.put("value", round(pred));
             point.put("lower", round(lower));
             point.put("upper", round(upper));
@@ -172,6 +196,14 @@ public class ForecastService {
         range.setStart(start);
         range.setEnd(end);
         return range;
+    }
+
+    /** 按输出别名取值，别名缺失时退回物理列名/指标名（兼容未配业务名的模型） */
+    private static Object cell(Map<String, Object> row, String alias, String fallback) {
+        if (alias != null && row.containsKey(alias)) {
+            return row.get(alias);
+        }
+        return fallback == null ? null : row.get(fallback);
     }
 
     /** 日期字段解析（java.sql.Date / LocalDate / ISO 字符串） */

@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.iqp.chat.service.ChatService;
 import com.iqp.chat.service.LlmCallLogService;
 import com.iqp.common.exception.BizException;
+import com.iqp.datasource.mapper.DataSourceMapper;
 import com.iqp.semantic.entity.MetricEntity;
 import com.iqp.semantic.entity.SemanticModelEntity;
 import com.iqp.semantic.mapper.MetricMapper;
@@ -39,6 +40,7 @@ public class McpService {
     private final ChatService chatService;
     private final MetricMapper metricMapper;
     private final SemanticModelMapper modelMapper;
+    private final DataSourceMapper dataSourceMapper;
     private final PermissionService permissionService;
     private final LlmCallLogService llmCallLogService;
 
@@ -169,32 +171,42 @@ public class McpService {
         return sb.toString();
     }
 
-    /** 指标目录：按 API Key 绑定用户可见数据源过滤（模型 → 数据源归属） */
+    /** 指标目录：按 API Key 绑定用户可见数据源过滤（优先用指标已存的归属，老数据走模型 → 数据源） */
     private String listMetrics() {
         List<MetricEntity> metrics = metricMapper.selectList(new LambdaQueryWrapper<MetricEntity>()
                 .eq(MetricEntity::getEnabled, 1)
                 .orderByAsc(MetricEntity::getName));
         java.util.Set<Long> visible = permissionService.visibleDatasourceIds(CurrentUser.get());
-        if (visible != null && !metrics.isEmpty()) {
-            java.util.Set<Long> metricModelIds = metrics.stream()
-                    .map(MetricEntity::getModelId).filter(java.util.Objects::nonNull)
-                    .collect(java.util.stream.Collectors.toSet());
-            java.util.Map<Long, Long> modelDs = new java.util.HashMap<>();
-            if (!metricModelIds.isEmpty()) {
-                for (SemanticModelEntity model : modelMapper.selectBatchIds(metricModelIds)) {
-                    modelDs.put(model.getId(), model.getDatasourceId());
-                }
+        java.util.Set<Long> metricModelIds = metrics.stream()
+                .map(MetricEntity::getModelId).filter(java.util.Objects::nonNull)
+                .collect(java.util.stream.Collectors.toSet());
+        java.util.Map<Long, Long> modelDs = new java.util.HashMap<>();
+        if (!metricModelIds.isEmpty()) {
+            for (SemanticModelEntity model : modelMapper.selectBatchIds(metricModelIds)) {
+                modelDs.put(model.getId(), model.getDatasourceId());
             }
-            metrics = metrics.stream()
-                    .filter(m -> visible.contains(modelDs.get(m.getModelId())))
-                    .toList();
         }
+        java.util.Map<Long, String> dsNames = new java.util.HashMap<>();
+        for (com.iqp.datasource.entity.DataSourceEntity ds : dataSourceMapper.selectList(null)) {
+            dsNames.put(ds.getId(), ds.getName());
+        }
+        metrics = metrics.stream()
+                .filter(m -> {
+                    Long dsId = m.getDatasourceId() != null ? m.getDatasourceId() : modelDs.get(m.getModelId());
+                    return dsId != null && (visible == null || visible.contains(dsId));
+                })
+                .toList();
         if (metrics.isEmpty()) {
             return "（暂无可见的启用指标）";
         }
+        long duplicateNames = metrics.stream().map(MetricEntity::getName).distinct().count();
+        boolean hasDuplicateName = duplicateNames < metrics.size();
         StringBuilder sb = new StringBuilder("指标目录：\n");
         for (MetricEntity m : metrics) {
             sb.append("- ").append(m.getName()).append("（").append(m.getLabel()).append("）");
+            if (hasDuplicateName && dsNames.containsKey(m.getDatasourceId())) {
+                sb.append("［数据源：").append(dsNames.get(m.getDatasourceId())).append("］");
+            }
             if (m.getDescription() != null && !m.getDescription().isBlank()) {
                 sb.append("：").append(m.getDescription());
             }

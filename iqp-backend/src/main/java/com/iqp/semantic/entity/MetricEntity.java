@@ -18,8 +18,11 @@ public class MetricEntity {
     @TableId(type = IdType.AUTO)
     private Long id;
 
-    /** 鎸囨爣鍚嶏紙鍏ㄥ眬鍞竴锛?*/
+    /** 指标名（同一数据源内唯一） */
     private String name;
+
+    /** 指标所属数据源（引用型指标沿引用链继承） */
+    private Long datasourceId;
 
     private String label;
 

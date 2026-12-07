@@ -200,7 +200,8 @@ public class ChatService {
             String datasourceBlock = autoMode ? buildDatasourceBlock(availableDatasources) : null;
             if (onProgress != null) onProgress.accept("intent");
             JsonNode decision = decide(ctx, question, historyBlock, candidates, termBlock, datasourceBlock);
-            applyDecision(result, decision);
+            Long decisionDsId = autoMode ? resolveDatasource(decision, availableDatasources) : fixedDsId;
+            applyDecision(result, decision, decisionDsId, question);
             // 兜底：问题包含指标中文名时按最长标签确定性命中，纠正 LLM 选到更宽泛指标
             if (result.getClarification() == null
                     && !"GREETING".equals(result.getIntent()) && !"OUT_OF_SCOPE".equals(result.getIntent())) {
@@ -369,6 +370,9 @@ public class ChatService {
             }
             metrics = metrics.stream()
                     .filter(m -> {
+                        if (m.getDatasourceId() != null) {
+                            return datasourceId.equals(m.getDatasourceId());
+                        }
                         if (m.getModelId() == null) return false;
                         Long dsId = modelDatasource.get(m.getModelId());
                         return datasourceId.equals(dsId);
@@ -655,15 +659,37 @@ public class ChatService {
         return null;
     }
 
+    /** 按「数据源 + 指标名」查指标（指标名只在同一数据源内唯一） */
+    private MetricEntity findMetricInDatasource(Long datasourceId, String name) {
+        if (name == null || name.isBlank()) {
+            return null;
+        }
+        LambdaQueryWrapper<MetricEntity> wrapper = new LambdaQueryWrapper<MetricEntity>()
+                .eq(MetricEntity::getName, name.trim());
+        if (datasourceId != null) {
+            wrapper.eq(MetricEntity::getDatasourceId, datasourceId);
+        }
+        MetricEntity metric = metricMapper.selectOne(wrapper.last("LIMIT 1"));
+        if (metric == null && datasourceId != null) {
+            metric = metricMapper.selectOne(new LambdaQueryWrapper<MetricEntity>()
+                    .eq(MetricEntity::getName, name.trim())
+                    .isNull(MetricEntity::getDatasourceId).last("LIMIT 1"));
+        }
+        return metric;
+    }
+
     /** 自动模式跨库防护：matched_metric 所属数据源与 LLM-1 选定不一致 → 清除指标走 NL2SQL */
     private void validateMetricDatasource(AskResult result, Long resolvedDsId) {
         if (result.getMatchedMetricId() == null) {
             return;
         }
         MetricEntity metric = metricMapper.selectById(result.getMatchedMetricId());
-        SemanticModelEntity model = metric == null || metric.getModelId() == null
-                ? null : modelMapper.selectById(metric.getModelId());
-        if (model == null || !resolvedDsId.equals(model.getDatasourceId())) {
+        Long metricDs = metric == null ? null : metric.getDatasourceId();
+        if (metricDs == null && metric != null && metric.getModelId() != null) {
+            SemanticModelEntity model = modelMapper.selectById(metric.getModelId());
+            metricDs = model == null ? null : model.getDatasourceId();
+        }
+        if (metricDs == null || !resolvedDsId.equals(metricDs)) {
             log.warn("自动路由跨库防护：指标 {} 不属于数据源 {}，降级 NL2SQL",
                     result.getMatchedMetricName(), resolvedDsId);
             result.setRouteChannel(null);
@@ -696,7 +722,7 @@ public class ChatService {
         return LlmOutputs.parseJson(objectMapper, chat.getContent());
     }
 
-    private void applyDecision(AskResult result, JsonNode decision) {
+    private void applyDecision(AskResult result, JsonNode decision, Long datasourceId, String question) {
         result.setRewrittenQuestion(LlmOutputs.text(decision, "rewritten_query", null));
         String intent = LlmOutputs.text(decision, "intent", "QUERY_TABLE");
         result.setIntent(intent);
@@ -716,8 +742,7 @@ public class ChatService {
         String metricName = matched.isObject() && matched.has("name")
                 ? matched.path("name").asText(null) : null;
         if (metricName != null && !metricName.isBlank()) {
-            MetricEntity metric = metricMapper.selectOne(new LambdaQueryWrapper<MetricEntity>()
-                    .eq(MetricEntity::getName, metricName).last("LIMIT 1"));
+            MetricEntity metric = findMetricInDatasource(datasourceId, metricName);
             if (metric == null || metric.getEnabled() == null || metric.getEnabled() != 1) {
                 log.warn("LLM 匹配的指标不存在或已停用，走 NL2SQL 兜底: {}", metricName);
             } else {
@@ -735,8 +760,7 @@ public class ChatService {
                         if (name == null || name.isBlank() || result.getMatchedMetricNames().contains(name.trim())) {
                             return;
                         }
-                        MetricEntity extra = metricMapper.selectOne(new LambdaQueryWrapper<MetricEntity>()
-                                .eq(MetricEntity::getName, name.trim()).last("LIMIT 1"));
+                        MetricEntity extra = findMetricInDatasource(datasourceId, name.trim());
                         if (extra != null && extra.getEnabled() != null && extra.getEnabled() == 1) {
                             result.getMatchedMetricNames().add(extra.getName());
                         }
@@ -774,6 +798,12 @@ public class ChatService {
             if (tr.getPeriod() != null) {
                 result.setTimeRange(tr);
             }
+        }
+        // 全量语义与默认时间窗口冲突：问题明确要全量且未指定时间时，撤销 LLM 补齐的默认窗口
+        if (result.getTimeRange() != null && isAllTimeQuestion(question)) {
+            log.info("全量语义撤销默认时间范围: question={}, period={}",
+                    question, result.getTimeRange().getPeriod());
+            result.setTimeRange(null);
         }
         JsonNode dims = decision.path("dimensions");
         if (dims.isArray()) {
@@ -822,6 +852,30 @@ public class ChatService {
         }
     }
 
+    /**
+     * 是否为「全量」语义：问题要求全量/历史/至今，且没有给出明确时间边界。
+     * 命中时撤销 LLM 缺省补齐的时间窗口，否则统计会被悄悄截断在近 30 天。
+     */
+    static boolean isAllTimeQuestion(String question) {
+        if (question == null || question.isBlank()) {
+            return false;
+        }
+        String q = question.replace(" ", "");
+        boolean allTime = q.contains("全量") || q.contains("历史") || q.contains("至今")
+                || q.contains("有史以来") || q.contains("所有时间") || q.contains("全部时间");
+        if (!allTime) {
+            return false;
+        }
+        if (q.contains("最近") || q.contains("近") || q.contains("过去") || q.contains("今天")
+                || q.contains("昨天") || q.contains("前天") || q.contains("本周") || q.contains("这周")
+                || q.contains("上周") || q.contains("本月") || q.contains("这个月") || q.contains("上月")
+                || q.contains("上个月") || q.contains("今年") || q.contains("去年") || q.contains("本年")
+                || q.contains("季度") || q.contains("半年") || q.contains("截至") || q.contains("截止")) {
+            return false;
+        }
+        return !q.matches(".*(19|20)\\d{2}年.*") && !q.matches(".*\\d{1,2}月.*");
+    }
+
     /** 指标中文名确定性兜底：问题包含指标 label 时直接命中（支持多指标） */
     private void applyLabelFallback(AskResult result, Long datasourceId, String question) {
         if (question == null || question.isBlank()) {
@@ -842,8 +896,10 @@ public class ChatService {
         }
         String normalized = question.toLowerCase();
         List<MetricEntity> hits = metrics.stream()
-                .filter(m -> m.getModelId() != null
-                        && (datasourceId == null || datasourceId.equals(modelDatasource.get(m.getModelId()))))
+                .filter(m -> datasourceId == null
+                        || datasourceId.equals(m.getDatasourceId())
+                        || (m.getDatasourceId() == null && m.getModelId() != null
+                            && datasourceId.equals(modelDatasource.get(m.getModelId()))))
                 .filter(m -> m.getLabel() != null && m.getLabel().length() >= 2
                         && normalized.contains(m.getLabel().toLowerCase()))
                 .sorted((a, b) -> Integer.compare(b.getLabel().length(), a.getLabel().length()))

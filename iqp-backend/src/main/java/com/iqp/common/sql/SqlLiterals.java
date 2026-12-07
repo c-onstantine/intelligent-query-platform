@@ -19,6 +19,17 @@ public final class SqlLiterals {
         return name != null && IDENTIFIER.matcher(name).matches();
     }
 
+    /** 裁剪首尾空白后校验；含控制字符（换行/制表/零宽等）一律视为非法 */
+    public static boolean isValidIdentifier(String name) {
+        if (name == null) return false;
+        String trimmed = name.trim();
+        if (trimmed.isEmpty()) return false;
+        for (int i = 0; i < trimmed.length(); i++) {
+            if (Character.isISOControl(trimmed.charAt(i))) return false;
+        }
+        return IDENTIFIER.matcher(trimmed).matches();
+    }
+
     /** 转义字符串字面量内容（不含外层引号）；非法字符直接拒绝，不做降级 */
     public static String escape(String value) {
         if (value == null) {

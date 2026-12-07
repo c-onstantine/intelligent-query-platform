@@ -7,6 +7,7 @@ import com.iqp.common.exception.BizException;
 import com.iqp.common.sql.SqlLiterals;
 import com.iqp.datasource.entity.DataSourceEntity;
 import com.iqp.datasource.mapper.DataSourceMapper;
+import com.iqp.semantic.mapper.ColumnMetaMapper;
 import com.iqp.semantic.mapper.MetricMapper;
 import com.iqp.semantic.mapper.SemanticModelMapper;
 import com.iqp.semantic.mapper.SmDimensionMapper;
@@ -35,6 +36,7 @@ import java.util.function.Function;
 import com.iqp.common.db.DialectHints;
 import com.iqp.semantic.support.AggFunction;
 import com.iqp.semantic.support.DimType;
+import com.iqp.semantic.entity.ColumnMetaEntity;
 import com.iqp.semantic.entity.MetricEntity;
 import com.iqp.semantic.entity.SemanticModelEntity;
 import com.iqp.semantic.entity.SmDimensionEntity;
@@ -60,6 +62,7 @@ public class MetricQueryEngine {
     private final SmMeasureMapper measureMapper;
     private final SmJoinMapper joinMapper;
     private final TableMetaMapper tableMetaMapper;
+    private final ColumnMetaMapper columnMetaMapper;
     private final DataSourceMapper dataSourceMapper;
     private final ObjectMapper objectMapper;
 
@@ -73,6 +76,8 @@ public class MetricQueryEngine {
         Map<Long, List<SmDimensionEntity>> dimensionsByModel = new HashMap<>();
         Map<Long, List<SmMeasureEntity>> measuresByModel = new HashMap<>();
         List<SmJoinEntity> joins = new ArrayList<>();
+        /** "tableMetaId|column" -> column_meta.dataType，筛选参数按列类型绑定 */
+        Map<String, String> columnTypes = new HashMap<>();
         DimRef timeRef;
         String granularity;
         String dbType;
@@ -208,7 +213,7 @@ public class MetricQueryEngine {
         // 1. 解析指标（递归 + 环检测）
         List<ResolvedMetric> resolved = new ArrayList<>();
         for (String name : metricNames) {
-            resolved.add(resolveMetric(name, new LinkedHashSet<>()));
+            resolved.add(resolveMetric(datasourceId, name, new LinkedHashSet<>()));
         }
 
         // 2. 数据源一致性：一次查询只能在一个数据源内 join
@@ -368,7 +373,13 @@ public class MetricQueryEngine {
                 on.add("cur." + quoteDisplay(d, qc) + " = prev." + quoteDisplay(d, qc));
             }
             sql.append(on.isEmpty() ? "1=1" : String.join(" AND ", on));
-            sql.append(" LIMIT ").append(limit);
+            if (dimCount > 0) {
+                // 有分组才需要截断行数：单行对比结果加 LIMIT 没有意义，LIMIT 0 还会把预览查成空结果
+                sql.append(" ORDER BY cur.").append(quoteDisplay(metricAliases.get(0), qc)).append(" DESC");
+                if (limit > 0) {
+                    sql.append(" LIMIT ").append(limit);
+                }
+            }
             return new BuiltSql(sql.toString(), params, output, buildPlanView(resolved, plan, dimRefs, timeRef, granularity),
                     buildMetadata(resolved, granularity));
         }
@@ -555,12 +566,12 @@ public class MetricQueryEngine {
                     List<String> marks = new ArrayList<>();
                     for (String v : values) {
                         marks.add("?");
-                        params.add(v.trim());
+                        params.add(filterValue(dr.model(), dr.dim(), v.trim()));
                     }
                     where.append(" AND ").append(col).append(" IN (").append(String.join(", ", marks)).append(")");
                 } else {
                     where.append(" AND ").append(col).append(" ").append(op).append(" ?");
-                    params.add(f.getValue());
+                    params.add(filterValue(dr.model(), f.getDim(), f.getValue()));
                 }
             }
         }
@@ -584,7 +595,8 @@ public class MetricQueryEngine {
                 sql.append(" ORDER BY ").append(quoteDisplay(aliases.get(dimRefs.size()), qc)).append(" DESC");
             }
         }
-        if (withLimit && limit > 0) {
+        if (withLimit && limit > 0 && !dimRefs.isEmpty()) {
+            // 无分组的聚合结果是单行，LIMIT 既不改变结果也不该出现在 SQL 里，避免被误认为截断明细
             sql.append(" LIMIT ").append(limit);
         }
         return new InnerSql(sql.toString(), aliases);
@@ -614,7 +626,9 @@ public class MetricQueryEngine {
             if (!dict.isArray() || dict.isEmpty()) {
                 return col;
             }
-            StringBuilder sb = new StringBuilder("CASE ").append(col);
+            // 数值列与文本标签在 CASE 里不能直接统一类型，比较主体与 ELSE 分支统一转文本
+            String subject = isTextDataType(dimensionDataType(dr.model(), dr.dim())) ? col : asText(col);
+            StringBuilder sb = new StringBuilder("CASE ").append(subject);
             for (JsonNode n : dict) {
                 String value = n.path("value").asText(null);
                 String label = n.path("label").asText(null);
@@ -622,10 +636,10 @@ public class MetricQueryEngine {
                     continue;
                 }
                 sb.append(" WHEN ? THEN ?");
-                params.add(value);
+                params.add(value.trim());
                 params.add(label);
             }
-            sb.append(" ELSE ").append(col).append(" END");
+            sb.append(" ELSE ").append(subject).append(" END");
             return sb.toString();
         } catch (BizException e) {
             throw e;
@@ -676,12 +690,12 @@ public class MetricQueryEngine {
                     List<String> marks = new ArrayList<>();
                     for (String v : values) {
                         marks.add("?");
-                        params.add(v.trim());
+                        params.add(filterValue(m.modelKey(), f.getDim(), v.trim()));
                     }
                     cond.append(fcol).append(" IN (").append(String.join(", ", marks)).append(")");
                 } else {
                     cond.append(fcol).append(" ").append(op).append(" ?");
-                    params.add(f.getValue());
+                    params.add(filterValue(m.modelKey(), f.getDim(), f.getValue()));
                 }
             }
             String aggOpen = agg == AggFunction.COUNT_DISTINCT ? "COUNT(DISTINCT CASE" : agg.name() + "(CASE";
@@ -706,11 +720,6 @@ public class MetricQueryEngine {
 
     // ==================== 指标解析 ====================
 
-    /** 保存期静态校验：按查询时同一套解析逻辑检查类型、引用、度量与循环引用 */
-    public void validateResolvable(String metricName) {
-        resolveMetric(metricName, new LinkedHashSet<>());
-    }
-
     /** 保存期全链路试编译：解析 + join + SQL 生成一次完成，把错误前移到配置期。 */
     public void validateCompiled(String metricName, Long datasourceId) {
         if (datasourceId == null) {
@@ -727,13 +736,12 @@ public class MetricQueryEngine {
         }
     }
 
-    private ResolvedMetric resolveMetric(String name, Set<String> path) {
+    private ResolvedMetric resolveMetric(Long datasourceId, String name, Set<String> path) {
         if (!path.add(name)) {
             throw new BizException("指标循环引用: " + String.join(" -> ", path) + " -> " + name);
         }
         try {
-            MetricEntity metric = metricMapper.selectOne(new LambdaQueryWrapper<MetricEntity>()
-                    .eq(MetricEntity::getName, name).last("LIMIT 1"));
+            MetricEntity metric = findMetricByName(datasourceId, name);
             if (metric == null) {
                 throw new BizException(404, "指标不存在: " + name);
             }
@@ -742,10 +750,10 @@ public class MetricQueryEngine {
             }
             ResolvedMetric resolved = switch (metric.getMetricType()) {
                 case "SIMPLE" -> resolveSimple(metric);
-                case "RATIO" -> resolveRatio(metric, path);
-                case "DERIVED" -> resolveDerived(metric, path);
-                case "CUMULATIVE" -> resolveCumulative(metric, path);
-                case "CONVERSION" -> resolveConversion(metric, path);
+                case "RATIO" -> resolveRatio(datasourceId, metric, path);
+                case "DERIVED" -> resolveDerived(datasourceId, metric, path);
+                case "CUMULATIVE" -> resolveCumulative(datasourceId, metric, path);
+                case "CONVERSION" -> resolveConversion(datasourceId, metric, path);
                 default -> throw new BizException("非法指标类型: " + metric.getMetricType());
             };
             resolved.metricType = metric.getMetricType();
@@ -760,12 +768,12 @@ public class MetricQueryEngine {
         }
     }
 
-    private ResolvedMetric resolveCumulative(MetricEntity metric, Set<String> path) {
+    private ResolvedMetric resolveCumulative(Long datasourceId, MetricEntity metric, Set<String> path) {
         String baseName = metric.getMeasureName();
         if (baseName == null || baseName.isBlank()) {
             throw new BizException("累计指标必须配置 base metric（measureName 字段）");
         }
-        ResolvedMetric base = resolveMetric(baseName.trim(), path);
+        ResolvedMetric base = resolveMetric(datasourceId, baseName.trim(), path);
         if (!"SIMPLE".equals(base.metricType)) {
             throw new BizException("累计指标的 base metric 必须是 SIMPLE 指标: " + baseName);
         }
@@ -776,8 +784,8 @@ public class MetricQueryEngine {
         return resolved;
     }
 
-    private ResolvedMetric resolveConversion(MetricEntity metric, Set<String> path) {
-        ResolvedMetric resolved = resolveRatio(metric, path);
+    private ResolvedMetric resolveConversion(Long datasourceId, MetricEntity metric, Set<String> path) {
+        ResolvedMetric resolved = resolveRatio(datasourceId, metric, path);
         resolved.metricType = "CONVERSION";
         return resolved;
     }
@@ -818,13 +826,13 @@ public class MetricQueryEngine {
         return new ResolvedMetric(metric.getName(), metric.getLabel(), modelKey, Set.of(modelKey), expr);
     }
 
-    private ResolvedMetric resolveRatio(MetricEntity metric, Set<String> path) {
-        MetricEntity numRef = findMetricByName(metric.getNumeratorMeasure());
-        MetricEntity denRef = findMetricByName(metric.getDenominatorMeasure());
+    private ResolvedMetric resolveRatio(Long datasourceId, MetricEntity metric, Set<String> path) {
+        MetricEntity numRef = findMetricByName(datasourceId, metric.getNumeratorMeasure());
+        MetricEntity denRef = findMetricByName(datasourceId, metric.getDenominatorMeasure());
         if (numRef != null && denRef != null) {
             // 新语义：分子分母引用指标（dbt ratio 风格），各自可带口径筛选
-            ResolvedMetric num = resolveMetric(numRef.getName(), path);
-            ResolvedMetric den = resolveMetric(denRef.getName(), path);
+            ResolvedMetric num = resolveMetric(datasourceId, numRef.getName(), path);
+            ResolvedMetric den = resolveMetric(datasourceId, denRef.getName(), path);
             Expr numExpr = withFilters(num.expr(), numRef.getName(),
                     parseSideFilters(metric.getNumeratorFilters(), numRef));
             Expr denExpr = withFilters(den.expr(), denRef.getName(),
@@ -845,12 +853,23 @@ public class MetricQueryEngine {
         return new ResolvedMetric(metric.getName(), metric.getLabel(), modelKey, Set.of(modelKey), expr);
     }
 
-    private MetricEntity findMetricByName(String name) {
+    private MetricEntity findMetricByName(Long datasourceId, String name) {
         if (name == null || name.isBlank()) {
             return null;
         }
-        return metricMapper.selectOne(new LambdaQueryWrapper<MetricEntity>()
-                .eq(MetricEntity::getName, name.trim()).last("LIMIT 1"));
+        LambdaQueryWrapper<MetricEntity> wrapper = new LambdaQueryWrapper<MetricEntity>()
+                .eq(MetricEntity::getName, name.trim());
+        if (datasourceId != null) {
+            wrapper.eq(MetricEntity::getDatasourceId, datasourceId);
+        }
+        MetricEntity metric = metricMapper.selectOne(wrapper.last("LIMIT 1"));
+        if (metric == null && datasourceId != null) {
+            // 兼容迁移前未回填数据源的存量指标
+            metric = metricMapper.selectOne(new LambdaQueryWrapper<MetricEntity>()
+                    .eq(MetricEntity::getName, name.trim())
+                    .isNull(MetricEntity::getDatasourceId).last("LIMIT 1"));
+        }
+        return metric;
     }
 
     /** 口径筛选叠加到被引用指标的表达式：仅单度量指标（Expr.Measure）支持，合并为 AND 条件 */
@@ -888,12 +907,12 @@ public class MetricQueryEngine {
         return filters;
     }
 
-    private ResolvedMetric resolveDerived(MetricEntity metric, Set<String> path) {
+    private ResolvedMetric resolveDerived(Long datasourceId, MetricEntity metric, Set<String> path) {
         String expression = metric.getExpression();
         if (expression == null || expression.isBlank()) {
             throw new BizException("DERIVED 指标 " + metric.getName() + " 缺少表达式");
         }
-        Function<String, Expr> refResolver = refName -> resolveMetric(refName, path).expr();
+        Function<String, Expr> refResolver = refName -> resolveMetric(datasourceId, refName, path).expr();
         ExprParser parser = new ExprParser(tokenize(expression), refResolver);
         Expr expr = parser.parse();
         Set<String> models = collectModels(expr);
@@ -1084,6 +1103,17 @@ public class MetricQueryEngine {
             }
         }
         ctx.joins = joinMapper.selectList(null);
+        List<Long> tableIds = models.stream().map(SemanticModelEntity::getTableMetaId)
+                .filter(id -> id != null).distinct().toList();
+        if (!tableIds.isEmpty()) {
+            for (ColumnMetaEntity col : columnMetaMapper.selectList(new LambdaQueryWrapper<ColumnMetaEntity>()
+                    .in(ColumnMetaEntity::getTableMetaId, tableIds))) {
+                if (col.getColumnName() != null) {
+                    ctx.columnTypes.put(col.getTableMetaId() + "|" + col.getColumnName().toLowerCase(),
+                            col.getDataType());
+                }
+            }
+        }
         DataSourceEntity ds = dataSourceMapper.selectById(datasourceId);
         ctx.dbType = ds == null ? null : ds.getDbType();
         buildContext.set(ctx);
@@ -1123,6 +1153,123 @@ public class MetricQueryEngine {
         }
         return null;
     }
+
+    /** 维度底层物理列类型（column_meta.dataType）；取不到时返回 null，按文本处理 */
+    private String dimensionDataType(String modelKey, String dimensionName) {
+        SemanticModelEntity model = requireModelByName(modelKey);
+        if (model.getTableMetaId() == null) {
+            return null;
+        }
+        SmDimensionEntity dim = findDimension(model, dimensionName);
+        String column = dimensionName;
+        if (dim != null) {
+            column = dim.getColumnName() == null || dim.getColumnName().isBlank()
+                    ? dim.getName() : dim.getColumnName();
+        }
+        if (column == null || column.isBlank()) {
+            return null;
+        }
+        String key = model.getTableMetaId() + "|" + column.toLowerCase();
+        BuildContext held = ctx();
+        if (held != null && held.columnTypes.containsKey(key)) {
+            return held.columnTypes.get(key);
+        }
+        ColumnMetaEntity meta = columnMetaMapper.selectOne(new LambdaQueryWrapper<ColumnMetaEntity>()
+                .eq(ColumnMetaEntity::getTableMetaId, model.getTableMetaId())
+                .eq(ColumnMetaEntity::getColumnName, column).last("LIMIT 1"));
+        String dataType = meta == null ? null : meta.getDataType();
+        if (held != null) {
+            held.columnTypes.put(key, dataType);
+        }
+        return dataType;
+    }
+
+    /**
+     * 按列类型绑定筛选参数。
+     * 字符串参数直接绑到 smallint/date 等列上，PostgreSQL 会报 operator does not exist，
+     * 因此数值/布尔/日期/时间戳列必须按原生类型绑定；值不匹配时提前给出可读报错。
+     */
+    private Object filterValue(String modelKey, String dimensionName, String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String type = dimensionDataType(modelKey, dimensionName);
+        String t = type == null ? "" : type.toLowerCase();
+        String value = raw.trim();
+        if (isNumericDataType(t)) {
+            if (!value.matches("[+-]?(\\d+(?:\\.\\d*)?|\\.\\d+)")
+                    && !value.matches("[+-]?\\d+[eE][+-]?\\d+")) {
+                throw new BizException("维度 " + dimensionName + " 为数值类型(" + type + ")，筛选值「"
+                        + raw + "」不是合法数字");
+            }
+            return new java.math.BigDecimal(value);
+        }
+        if (t.contains("bool")) {
+            String v = value.toLowerCase();
+            if (Set.of("true", "1", "t", "yes", "y").contains(v)) {
+                return Boolean.TRUE;
+            }
+            if (Set.of("false", "0", "f", "no", "n").contains(v)) {
+                return Boolean.FALSE;
+            }
+            throw new BizException("维度 " + dimensionName + " 为布尔类型，筛选值「" + raw + "」只能是 true/false");
+        }
+        if (t.contains("timestamp") || t.contains("datetime")) {
+            try {
+                String normalized = value.replace('/', '-').replace(' ', 'T');
+                java.time.LocalDateTime ts = normalized.length() <= 10
+                        ? java.time.LocalDate.parse(normalized).atStartOfDay()
+                        : java.time.LocalDateTime.parse(normalized);
+                return java.sql.Timestamp.valueOf(ts);
+            } catch (Exception e) {
+                throw new BizException("维度 " + dimensionName + " 为时间类型，筛选值「" + raw
+                        + "」需为 yyyy-MM-dd 或 yyyy-MM-dd HH:mm:ss");
+            }
+        }
+        if (t.contains("date")) {
+            try {
+                return java.sql.Date.valueOf(java.time.LocalDate.parse(value.replace('/', '-')));
+            } catch (Exception e) {
+                throw new BizException("维度 " + dimensionName + " 为日期类型，筛选值「" + raw + "」需为 yyyy-MM-dd");
+            }
+        }
+        if (t.equals("time") || t.startsWith("time ")) {
+            try {
+                return java.sql.Time.valueOf(java.time.LocalTime.parse(value));
+            } catch (Exception e) {
+                throw new BizException("维度 " + dimensionName + " 为时间类型，筛选值「" + raw + "」需为 HH:mm:ss");
+            }
+        }
+        return raw;
+    }
+
+    private boolean isNumericDataType(String type) {
+        return Set.of("smallint", "int2", "integer", "int", "int4", "bigint", "int8", "tinyint", "mediumint",
+                "serial", "smallserial", "bigserial", "numeric", "decimal", "dec", "number", "real", "float",
+                "double", "double precision", "money").contains(type);
+    }
+
+    /** 文本类型判定；类型未知时按文本处理，保持原有 SQL 形态 */
+    private boolean isTextDataType(String type) {
+        if (type == null || type.isBlank()) {
+            return true;
+        }
+        String t = type.toLowerCase();
+        for (String name : Set.of("char", "text", "string", "clob", "uuid", "enum", "set", "json", "citext", "name")) {
+            if (t.contains(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 非文本列转文本，用于 enumDict 的 CASE 翻译统一类型 */
+    private String asText(String expression) {
+        BuildContext held = ctx();
+        String dbType = held == null ? null : held.dbType;
+        return "CAST(" + expression + " AS " + (DialectHints.useBackquote(dbType) ? "CHAR(255)" : "TEXT") + ")";
+    }
+
     private JoinGraph loadGraph(Long datasourceId) {
         Map<Long, SemanticModelEntity> byId = new HashMap<>();
         Map<String, SemanticModelEntity> byName = new HashMap<>();
@@ -1504,6 +1651,25 @@ public class MetricQueryEngine {
             char c = expression.charAt(i);
             if (Character.isWhitespace(c)) {
                 i++;
+            } else if (c == '[') {
+                // 方括号引用指标名：[paid_gmv]，与「插入引用」生成的写法保持一致
+                int j = i + 1;
+                while (j < expression.length() && expression.charAt(j) != ']') {
+                    if (expression.charAt(j) == '[') {
+                        throw new BizException("表达式方括号引用不支持嵌套: "
+                                + expression.substring(i, j + 1));
+                    }
+                    j++;
+                }
+                if (j >= expression.length()) {
+                    throw new BizException("表达式缺少右方括号 ]: " + expression.substring(i));
+                }
+                String ref = expression.substring(i + 1, j).trim();
+                if (ref.isEmpty()) {
+                    throw new BizException("表达式包含空的指标引用 []");
+                }
+                tokens.add(new Token("REF", ref));
+                i = j + 1;
             } else if (Character.isDigit(c)) {
                 int j = i;
                 while (j < expression.length() && (Character.isDigit(expression.charAt(j)) || expression.charAt(j) == '.')) {
@@ -1574,6 +1740,9 @@ public class MetricQueryEngine {
             Token t = tokens.get(pos++);
             if ("NUM".equals(t.type())) {
                 return new Expr.Num(t.value());
+            }
+            if ("REF".equals(t.type())) {
+                return refResolver.apply(t.value());
             }
             if ("IDENT".equals(t.type())) {
                 if (pos < tokens.size() && "(".equals(tokens.get(pos).value())) {

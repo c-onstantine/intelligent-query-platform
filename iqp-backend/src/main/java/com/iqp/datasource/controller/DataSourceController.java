@@ -154,8 +154,10 @@ public class DataSourceController {
         Integer modelRefs = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM semantic_model WHERE datasource_id = ? AND deleted = 0", Integer.class, id);
         Integer metricRefs = jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM metric m JOIN semantic_model sm ON sm.id = m.model_id "
-                        + "WHERE sm.datasource_id = ? AND m.enabled = 1", Integer.class, id);
+                "SELECT COUNT(*) FROM metric m LEFT JOIN semantic_model sm ON sm.id = m.model_id "
+                        + "WHERE m.enabled = 1 AND (m.datasource_id = ? "
+                        + "OR (m.datasource_id IS NULL AND sm.datasource_id = ?))",
+                Integer.class, id, id);
         if ((modelRefs != null && modelRefs > 0) || (metricRefs != null && metricRefs > 0)) {
             // 有语义模型/启用指标引用时只停用，避免历史查询、分享与审计链断裂
             com.iqp.datasource.entity.DataSourceEntity ds = dataSourceMapper.selectById(id);

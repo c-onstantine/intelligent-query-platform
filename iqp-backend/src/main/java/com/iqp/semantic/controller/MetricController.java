@@ -25,8 +25,10 @@ import org.springframework.web.bind.annotation.*;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import com.iqp.semantic.entity.MetricEntity;
@@ -95,6 +97,8 @@ public class MetricController {
         private Integer cumulativeWindow;
         private String conversionEntity;
         private Integer conversionWindowDays;
+        /** 指标所属数据源（同一数据源内指标名唯一；缺省时按模型/引用推导） */
+        private Long datasourceId;
     }
 
     // ==================== CRUD ====================
@@ -102,14 +106,99 @@ public class MetricController {
     @GetMapping
     public R<List<MetricEntity>> list(@RequestParam(required = false) String metricType,
                                       @RequestParam(required = false) String keyword,
-                                      @RequestParam(required = false) Long modelId) {
+                                      @RequestParam(required = false) Long modelId,
+                                      @RequestParam(required = false) Long datasourceId) {
         LambdaQueryWrapper<MetricEntity> wrapper = new LambdaQueryWrapper<MetricEntity>()
                 .eq(metricType != null && !metricType.isBlank(), MetricEntity::getMetricType, metricType)
                 .eq(modelId != null, MetricEntity::getModelId, modelId)
                 .and(keyword != null && !keyword.isBlank(),
                         w -> w.like(MetricEntity::getName, keyword).or().like(MetricEntity::getLabel, keyword))
                 .orderByAsc(MetricEntity::getName);
-        return R.ok(metricMapper.selectList(wrapper));
+        List<MetricEntity> metrics = metricMapper.selectList(wrapper);
+        if (datasourceId == null) {
+            return R.ok(metrics);
+        }
+        return R.ok(filterByDatasource(metrics, datasourceId));
+    }
+
+    /** 按数据源过滤：优先用指标上已存的归属，迁移前的老数据沿模型/引用链解析 */
+    private List<MetricEntity> filterByDatasource(List<MetricEntity> metrics, Long datasourceId) {
+        Map<Long, Long> modelDatasource = modelDatasourceIndex();
+        Map<String, MetricEntity> metricByName = metricNameIndex();
+        Map<Long, Long> resolved = new HashMap<>();
+        return metrics.stream()
+                .filter(m -> datasourceId.equals(resolveDatasourceIdQuietly(
+                        m, modelDatasource, metricByName, resolved, new HashSet<>())))
+                .toList();
+    }
+
+    /** modelId -> datasourceId，一次查询供批量解析使用 */
+    private Map<Long, Long> modelDatasourceIndex() {
+        Map<Long, Long> index = new HashMap<>();
+        for (SemanticModelEntity model : modelMapper.selectList(null)) {
+            index.put(model.getId(), model.getDatasourceId());
+        }
+        return index;
+    }
+
+    /** 指标名 -> 指标，一次查询供批量解析引用链使用（优先取未回填数据源的存量指标） */
+    private Map<String, MetricEntity> metricNameIndex() {
+        Map<String, MetricEntity> index = new HashMap<>();
+        for (MetricEntity metric : metricMapper.selectList(null)) {
+            MetricEntity old = index.get(metric.getName());
+            if (old == null || old.getDatasourceId() != null) {
+                index.put(metric.getName(), metric);
+            }
+        }
+        return index;
+    }
+
+    /**
+     * 安静版数据源解析：与 resolveDatasourceId 语义一致（RATIO 取分子、CUMULATIVE 取基础指标、
+     * DERIVED 取首个可解析的引用指标），但解析失败或引用成环时返回 null，不抛异常。
+     */
+    private Long resolveDatasourceIdQuietly(MetricEntity metric, Map<Long, Long> modelDatasource,
+                                            Map<String, MetricEntity> metricByName,
+                                            Map<Long, Long> resolved, Set<Long> visiting) {
+        if (metric == null || metric.getId() == null) {
+            return null;
+        }
+        if (metric.getDatasourceId() != null) {
+            return metric.getDatasourceId();
+        }
+        Long known = resolved.get(metric.getId());
+        if (known != null) {
+            return known;
+        }
+        if (!visiting.add(metric.getId())) {
+            return null;
+        }
+        Long datasourceId = null;
+        String type = metric.getMetricType();
+        if ("RATIO".equals(type) || "CONVERSION".equals(type)) {
+            datasourceId = resolveDatasourceIdQuietly(metricByName.get(metric.getNumeratorMeasure()),
+                    modelDatasource, metricByName, resolved, visiting);
+        } else if ("CUMULATIVE".equals(type)) {
+            datasourceId = resolveDatasourceIdQuietly(metricByName.get(metric.getMeasureName()),
+                    modelDatasource, metricByName, resolved, visiting);
+        }
+        if (datasourceId == null && metric.getModelId() != null) {
+            datasourceId = modelDatasource.get(metric.getModelId());
+        }
+        if (datasourceId == null && "DERIVED".equals(type) && !isBlank(metric.getExpression())) {
+            for (String ref : idents(metric.getExpression())) {
+                datasourceId = resolveDatasourceIdQuietly(metricByName.get(ref),
+                        modelDatasource, metricByName, resolved, visiting);
+                if (datasourceId != null) {
+                    break;
+                }
+            }
+        }
+        visiting.remove(metric.getId());
+        if (datasourceId != null) {
+            resolved.put(metric.getId(), datasourceId);
+        }
+        return datasourceId;
     }
 
     @GetMapping("/{id}")
@@ -120,13 +209,15 @@ public class MetricController {
     @PostMapping
     @Transactional
     public R<Long> create(@RequestBody @Valid MetricSaveReq req) {
-        validate(req, null);
+        Long datasourceId = resolveRequestDatasource(req, null);
+        validate(req, null, datasourceId);
         MetricEntity metric = new MetricEntity();
         apply(metric, req);
+        metric.setDatasourceId(datasourceId);
         metric.setVersion(1);
         metricMapper.insert(metric);
         if (metric.getEnabled() != null && metric.getEnabled() == 1) {
-            queryEngine.validateCompiled(metric.getName(), resolveDatasourceId(metric));
+            queryEngine.validateCompiled(metric.getName(), datasourceId);
         }
         syncDependencies(metric);
         changeLog(metric, "CREATE", null);
@@ -140,18 +231,20 @@ public class MetricController {
     public R<Void> update(@PathVariable Long id, @RequestBody @Valid MetricSaveReq req) {
         MetricEntity metric = require(id);
         MetricEntity before = copy(metric);
-        validate(req, id);
+        Long datasourceId = resolveRequestDatasource(req, metric);
+        validate(req, id, datasourceId);
         if (!metric.getName().equals(req.getName())) {
-            assertNotReferenced(metric.getName(), id, "重命名");
+            assertNotReferenced(datasourceId, metric.getName(), id, "重命名");
         }
         if (req.getEnabled() != null && req.getEnabled() == 0) {
-            assertNotReferenced(metric.getName(), id, "停用");
+            assertNotReferenced(datasourceId, metric.getName(), id, "停用");
         }
         apply(metric, req);
+        metric.setDatasourceId(datasourceId);
         metric.setVersion((metric.getVersion() == null ? 1 : metric.getVersion()) + 1);
         metricMapper.updateById(metric);
         if (metric.getEnabled() != null && metric.getEnabled() == 1) {
-            queryEngine.validateCompiled(metric.getName(), resolveDatasourceId(metric));
+            queryEngine.validateCompiled(metric.getName(), datasourceId);
         }
         syncDependencies(metric);
         changeLog(metric, "UPDATE", before);
@@ -164,7 +257,7 @@ public class MetricController {
     @Transactional
     public R<Void> delete(@PathVariable Long id) {
         MetricEntity metric = require(id);
-        assertNotReferenced(metric.getName(), id, "删除");
+        assertNotReferenced(metric.getDatasourceId(), metric.getName(), id, "删除");
         metricMapper.deleteById(id);
         jdbcTemplate.update("DELETE FROM metric_dependency WHERE metric_id = ? OR depends_on_metric_id = ?", id, id);
         changeLog(metric, "DELETE", copy(metric));
@@ -196,14 +289,22 @@ public class MetricController {
         List<MetricEntity> metrics = metricMapper.selectList(wrapper);
         int success = 0;
         int fail = 0;
+        int total = 0;
         List<String> failedNames = new ArrayList<>();
+        Map<Long, Long> modelDatasource = modelDatasourceIndex();
+        Map<String, MetricEntity> metricByName = metricNameIndex();
+        Map<Long, Long> resolved = new HashMap<>();
         for (MetricEntity metric : metrics) {
             if (datasourceId != null) {
-                Long dsId = resolveDatasourceId(metric);
+                Long dsId = metric.getDatasourceId();
+                if (dsId == null) {
+                    dsId = resolveDatasourceIdQuietly(metric, modelDatasource, metricByName, resolved, new HashSet<>());
+                }
                 if (!datasourceId.equals(dsId)) {
                     continue;
                 }
             }
+            total++;
             try {
                 upsertEmbedding(metric);
                 success++;
@@ -213,9 +314,9 @@ public class MetricController {
             }
         }
         log.info("批量重向量化完成: datasourceId={}, total={}, success={}, fail={}",
-                datasourceId, metrics.size(), success, fail);
+                datasourceId, total, success, fail);
         return R.ok(java.util.Map.of(
-                "total", metrics.size(),
+                "total", total,
                 "success", success,
                 "fail", fail,
                 "failed", failedNames));
@@ -228,8 +329,7 @@ public class MetricController {
         MetricQueryEngine.QueryRequest request = new MetricQueryEngine.QueryRequest();
         request.setMetrics(List.of(metric.getName()));
         request.setLimit(0);
-        Long datasourceId = resolveDatasourceId(metric);
-        MetricQueryEngine.BuiltSql built = queryEngine.build(datasourceId, request);
+        Long datasourceId = resolveDatasourceId(metric);        MetricQueryEngine.BuiltSql built = queryEngine.build(datasourceId, request);
         return R.ok(java.util.Map.of(
                 "sql", built.sql(),
                 "params", built.params(),
@@ -240,7 +340,7 @@ public class MetricController {
 
     // ==================== 校验 ====================
 
-    private void validate(MetricSaveReq req, Long selfId) {
+    private void validate(MetricSaveReq req, Long selfId, Long datasourceId) {
         if (!SqlLiterals.isIdentifier(req.getName())) {
             throw new BizException("指标名仅允许字母数字下划线");
         }
@@ -248,10 +348,14 @@ public class MetricController {
                 .contains(req.getMetricType())) {
             throw new BizException("指标类型仅支持 SIMPLE/RATIO/DERIVED/CUMULATIVE/CONVERSION");
         }
-        MetricEntity exists = metricMapper.selectOne(new LambdaQueryWrapper<MetricEntity>()
-                .eq(MetricEntity::getName, req.getName()).last("LIMIT 1"));
+        LambdaQueryWrapper<MetricEntity> existsWrapper = new LambdaQueryWrapper<MetricEntity>()
+                .eq(MetricEntity::getName, req.getName());
+        if (datasourceId != null) {
+            existsWrapper.eq(MetricEntity::getDatasourceId, datasourceId);
+        }
+        MetricEntity exists = metricMapper.selectOne(existsWrapper.last("LIMIT 1"));
         if (exists != null && !exists.getId().equals(selfId)) {
-            throw new BizException("指标名已存在: " + req.getName());
+            throw new BizException("该数据源下指标名已存在: " + req.getName() + "（指标名在同一数据源内唯一）");
         }
         switch (req.getMetricType()) {
             case "SIMPLE" -> {
@@ -261,15 +365,18 @@ public class MetricController {
                 if (isBlank(req.getMeasureName())) {
                     throw new BizException("SIMPLE 指标必须指定度量");
                 }
+                validateModelDatasource(req.getModelId(), datasourceId);
                 validateMetricFilters(req);
             }
             case "RATIO", "CONVERSION" -> {
-                MetricEntity numRef = isBlank(req.getNumeratorMeasure()) ? null : findMetric(req.getNumeratorMeasure());
-                MetricEntity denRef = isBlank(req.getDenominatorMeasure()) ? null : findMetric(req.getDenominatorMeasure());
+                MetricEntity numRef = isBlank(req.getNumeratorMeasure()) ? null
+                        : findMetric(req.getNumeratorMeasure(), datasourceId);
+                MetricEntity denRef = isBlank(req.getDenominatorMeasure()) ? null
+                        : findMetric(req.getDenominatorMeasure(), datasourceId);
                 if (numRef != null || denRef != null) {
                     // 新语义：分子分母引用指标（dbt ratio 风格），模型非必填
                     if (numRef == null || denRef == null) {
-                        throw new BizException("RATIO 分子/分母必须同时引用已存在的指标");
+                        throw new BizException("RATIO 分子/分母必须同时引用该数据源下已存在的指标");
                     }
                     if (numRef.getEnabled() == null || numRef.getEnabled() != 1
                             || denRef.getEnabled() == null || denRef.getEnabled() != 1) {
@@ -282,6 +389,7 @@ public class MetricController {
                     if (req.getName().equals(numRef.getName()) || req.getName().equals(denRef.getName())) {
                         throw new BizException("RATIO 指标不能引用自身");
                     }
+                    assertSameDatasource(List.of(numRef, denRef), "RATIO 分子/分母");
                     validateSideFilters(req.getNumeratorFilters(), numRef, "分子");
                     validateSideFilters(req.getDenominatorFilters(), denRef, "分母");
                 } else {
@@ -292,6 +400,7 @@ public class MetricController {
                     if (isBlank(req.getNumeratorMeasure()) || isBlank(req.getDenominatorMeasure())) {
                         throw new BizException("RATIO 指标必须指定分子与分母度量");
                     }
+                    validateModelDatasource(req.getModelId(), datasourceId);
                     validateMetricFilters(req);
                 }
             }
@@ -299,9 +408,9 @@ public class MetricController {
                 if (isBlank(req.getMeasureName())) {
                     throw new BizException("CUMULATIVE 指标必须填写 base metric（measureName）");
                 }
-                MetricEntity base = findMetric(req.getMeasureName());
+                MetricEntity base = findMetric(req.getMeasureName(), datasourceId);
                 if (base == null || base.getEnabled() == null || base.getEnabled() != 1) {
-                    throw new BizException("CUMULATIVE base metric 不存在或已停用");
+                    throw new BizException("CUMULATIVE base metric 在该数据源下不存在或已停用");
                 }
                 if (!"SIMPLE".equals(base.getMetricType())) {
                     throw new BizException("CUMULATIVE base metric 必须是 SIMPLE 指标");
@@ -325,20 +434,33 @@ public class MetricController {
                 if (refs.isEmpty()) {
                     throw new BizException("DERIVED 表达式未引用任何指标");
                 }
+                List<MetricEntity> refMetrics = new ArrayList<>();
                 for (String ref : refs) {
-                    MetricEntity target = metricMapper.selectOne(new LambdaQueryWrapper<MetricEntity>()
-                            .eq(MetricEntity::getName, ref).last("LIMIT 1"));
+                    MetricEntity target = findMetric(ref, datasourceId);
                     if (target == null) {
-                        throw new BizException(404, "表达式引用的指标不存在: " + ref);
+                        throw new BizException(404, "表达式引用的指标在该数据源下不存在: " + ref);
                     }
                     if (target.getEnabled() == null || target.getEnabled() != 1) {
                         throw new BizException("表达式引用的指标已停用: " + ref);
                     }
+                    refMetrics.add(target);
                 }
-                assertNoCycle(req.getName(), req.getExpression());
+                assertNoCycle(req.getName(), req.getExpression(), datasourceId);
+                assertSameDatasource(refMetrics, "DERIVED 表达式引用的指标");
             }
             default -> {
             }
+        }
+    }
+
+    /** 模型必须属于指标所在数据源 */
+    private void validateModelDatasource(Long modelId, Long datasourceId) {
+        SemanticModelEntity model = modelMapper.selectById(modelId);
+        if (model == null) {
+            throw new BizException(404, "模型不存在: " + modelId);
+        }
+        if (datasourceId != null && !datasourceId.equals(model.getDatasourceId())) {
+            throw new BizException("模型 " + model.getName() + " 属于其它数据源，请先切换数据源");
         }
     }
 
@@ -424,16 +546,110 @@ public class MetricController {
         }
     }
 
-    private MetricEntity findMetric(String name) {
+    /**
+     * 跨数据源引用校验：一组被引用指标必须同属同一数据源。
+     * 指标归属由引用链解析，跨源引用会让指标归属不唯一，按数据源管理时不落在任何一侧。
+     * 解析不出数据源的指标跳过，交由其它校验兜底。
+     */
+    private void assertSameDatasource(List<MetricEntity> metrics, String what) {
+        Map<Long, Long> modelDatasource = modelDatasourceIndex();
+        Map<String, MetricEntity> metricByName = metricNameIndex();
+        Long expected = null;
+        String expectedName = null;
+        for (MetricEntity metric : metrics) {
+            Long datasourceId = resolveDatasourceIdQuietly(metric, modelDatasource, metricByName,
+                    new HashMap<>(), new HashSet<>());
+            if (datasourceId == null) {
+                continue;
+            }
+            if (expected == null) {
+                expected = datasourceId;
+                expectedName = metric.getName();
+            } else if (!expected.equals(datasourceId)) {
+                throw new BizException(what + "必须属于同一数据源：" + expectedName + " 与 " + metric.getName());
+            }
+        }
+    }
+
+    /** 按「数据源 + 指标名」查指标；数据源为空时按名称全局兜底（仅兼容迁移前数据） */
+    private MetricEntity findMetric(String name, Long datasourceId) {
         if (isBlank(name)) {
             return null;
         }
-        return metricMapper.selectOne(new LambdaQueryWrapper<MetricEntity>()
-                .eq(MetricEntity::getName, name.trim()).last("LIMIT 1"));
+        LambdaQueryWrapper<MetricEntity> wrapper = new LambdaQueryWrapper<MetricEntity>()
+                .eq(MetricEntity::getName, name.trim());
+        if (datasourceId != null) {
+            wrapper.eq(MetricEntity::getDatasourceId, datasourceId);
+        }
+        MetricEntity metric = metricMapper.selectOne(wrapper.last("LIMIT 1"));
+        if (metric == null && datasourceId != null) {
+            metric = metricMapper.selectOne(new LambdaQueryWrapper<MetricEntity>()
+                    .eq(MetricEntity::getName, name.trim())
+                    .isNull(MetricEntity::getDatasourceId).last("LIMIT 1"));
+        }
+        return metric;
     }
 
-    /** DERIVED 环检测：从表达式引用出发 DFS，回到自身即环 */
-    private void assertNoCycle(String name, String expression) {
+    /**
+     * 解析本次保存的指标归属数据源：请求显式指定优先；更新时沿用已有归属且不允许变更；
+     * 缺省时按模型 / 引用的指标推导。
+     */
+    private Long resolveRequestDatasource(MetricSaveReq req, MetricEntity existing) {
+        Long existingDs = existing == null ? null : existing.getDatasourceId();
+        Long requestedDs = req.getDatasourceId();
+        if (existingDs != null) {
+            if (requestedDs != null && !requestedDs.equals(existingDs)) {
+                throw new BizException("指标所属数据源不可变更，请在目标数据源下重新创建指标");
+            }
+            return existingDs;
+        }
+        if (requestedDs != null) {
+            return requestedDs;
+        }
+        if (req.getModelId() != null) {
+            SemanticModelEntity model = modelMapper.selectById(req.getModelId());
+            if (model == null) {
+                throw new BizException(404, "模型不存在: " + req.getModelId());
+            }
+            return model.getDatasourceId();
+        }
+        MetricEntity ref = findReferencedMetric(req);
+        if (ref != null) {
+            Long refDs = ref.getDatasourceId();
+            if (refDs == null) {
+                refDs = resolveDatasourceIdQuietly(ref, modelDatasourceIndex(), metricNameIndex(),
+                        new HashMap<>(), new HashSet<>());
+            }
+            if (refDs != null) {
+                return refDs;
+            }
+        }
+        throw new BizException("无法确定指标所属数据源，请指定数据源或绑定模型");
+    }
+
+    /** 按指标类型取一个用于推导数据源的引用指标 */
+    private MetricEntity findReferencedMetric(MetricSaveReq req) {
+        String type = req.getMetricType();
+        if ("RATIO".equals(type) || "CONVERSION".equals(type)) {
+            MetricEntity num = findMetric(req.getNumeratorMeasure(), null);
+            return num != null ? num : findMetric(req.getDenominatorMeasure(), null);
+        }
+        if ("CUMULATIVE".equals(type)) {
+            return findMetric(req.getMeasureName(), null);
+        }
+        if ("DERIVED".equals(type) && !isBlank(req.getExpression())) {
+            for (String ref : idents(req.getExpression())) {
+                MetricEntity target = findMetric(ref, null);
+                if (target != null) {
+                    return target;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** DERIVED 环检测：从表达式引用出发 DFS，回到自身即环（引用限定在同一数据源内） */
+    private void assertNoCycle(String name, String expression, Long datasourceId) {
         Set<String> visited = new HashSet<>();
         Deque<String> stack = new ArrayDeque<>(idents(expression));
         while (!stack.isEmpty()) {
@@ -444,10 +660,9 @@ public class MetricController {
             if (!visited.add(current)) {
                 continue;
             }
-            MetricEntity metric = metricMapper.selectOne(new LambdaQueryWrapper<MetricEntity>()
-                    .eq(MetricEntity::getName, current).last("LIMIT 1"));
+            MetricEntity metric = findMetric(current, datasourceId);
             if (metric == null) {
-                throw new BizException(404, "引用指标不存在: " + current);
+                throw new BizException(404, "引用指标在该数据源下不存在: " + current);
             }
             if ("DERIVED".equals(metric.getMetricType()) && !isBlank(metric.getExpression())) {
                 stack.addAll(idents(metric.getExpression()));
@@ -455,12 +670,12 @@ public class MetricController {
         }
     }
 
-    /** 停用/删除前检查：是否被其它 DERIVED / RATIO 指标引用 */
-    private void assertNotReferenced(String name, Long selfId, String action) {
+    /** 停用/删除前检查：是否被同一数据源内的其它 DERIVED / RATIO 指标引用 */
+    private void assertNotReferenced(Long datasourceId, String name, Long selfId, String action) {
         List<MetricEntity> derived = metricMapper.selectList(new LambdaQueryWrapper<MetricEntity>()
                 .eq(MetricEntity::getMetricType, "DERIVED"));
         for (MetricEntity m : derived) {
-            if (m.getId().equals(selfId)) {
+            if (m.getId().equals(selfId) || !sameDatasource(m, datasourceId)) {
                 continue;
             }
             if (!isBlank(m.getExpression()) && idents(m.getExpression()).contains(name)) {
@@ -470,7 +685,7 @@ public class MetricController {
         List<MetricEntity> ratios = metricMapper.selectList(new LambdaQueryWrapper<MetricEntity>()
                 .eq(MetricEntity::getMetricType, "RATIO"));
         for (MetricEntity m : ratios) {
-            if (m.getId().equals(selfId)) {
+            if (m.getId().equals(selfId) || !sameDatasource(m, datasourceId)) {
                 continue;
             }
             if (name.equals(m.getNumeratorMeasure()) || name.equals(m.getDenominatorMeasure())) {
@@ -478,6 +693,13 @@ public class MetricController {
                         + " 的分子/分母引用，请先处理该指标再" + action);
             }
         }
+    }
+
+    private boolean sameDatasource(MetricEntity metric, Long datasourceId) {
+        if (datasourceId == null || metric.getDatasourceId() == null) {
+            return true;
+        }
+        return datasourceId.equals(metric.getDatasourceId());
     }
 
     /** 提取表达式中的标识符（指标引用名） */
@@ -597,7 +819,7 @@ public class MetricController {
             refs.add(metric.getMeasureName());
         }
         for (String ref : new HashSet<>(refs)) {
-            MetricEntity target = findMetric(ref);
+            MetricEntity target = findMetric(ref, metric.getDatasourceId());
             if (target == null || target.getId().equals(metric.getId())) {
                 continue;
             }
@@ -608,10 +830,13 @@ public class MetricController {
         }
     }
 
-    /** 指标 → 数据源（SIMPLE/RATIO 取模型；新版 RATIO 取分子引用指标的模型；DERIVED 取首个引用指标的模型数据源） */
+    /** 指标 → 数据源：优先取已存归属；迁移前的老数据按模型 / 引用链推导 */
     private Long resolveDatasourceId(MetricEntity metric) {
+        if (metric.getDatasourceId() != null) {
+            return metric.getDatasourceId();
+        }
         if ("RATIO".equals(metric.getMetricType()) || "CONVERSION".equals(metric.getMetricType())) {
-            MetricEntity numRef = findMetric(metric.getNumeratorMeasure());
+            MetricEntity numRef = findMetric(metric.getNumeratorMeasure(), null);
             if (numRef != null && numRef.getModelId() != null) {
                 SemanticModelEntity model = modelMapper.selectById(numRef.getModelId());
                 if (model != null) {
@@ -620,7 +845,7 @@ public class MetricController {
             }
         }
         if ("CUMULATIVE".equals(metric.getMetricType())) {
-            MetricEntity base = findMetric(metric.getMeasureName());
+            MetricEntity base = findMetric(metric.getMeasureName(), null);
             if (base != null) {
                 return resolveDatasourceId(base);
             }
@@ -634,8 +859,10 @@ public class MetricController {
         }
         Set<String> refs = idents(metric.getExpression() == null ? "" : metric.getExpression());
         for (String ref : refs) {
-            MetricEntity target = metricMapper.selectOne(new LambdaQueryWrapper<MetricEntity>()
-                    .eq(MetricEntity::getName, ref).last("LIMIT 1"));
+            MetricEntity target = findMetric(ref, null);
+            if (target != null && target.getDatasourceId() != null) {
+                return target.getDatasourceId();
+            }
             if (target != null && target.getModelId() != null) {
                 SemanticModelEntity model = modelMapper.selectById(target.getModelId());
                 if (model != null) {

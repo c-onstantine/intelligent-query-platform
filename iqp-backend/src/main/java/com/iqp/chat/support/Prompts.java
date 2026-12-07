@@ -33,14 +33,14 @@ public final class Prompts {
             2. 延续仍适用的条件（维度/筛选/时间）；明确修改的条件用新值；明确撤销的条件移除（如"不要华东了"删掉该筛选）
             3. 同一条件以最近一次修改为准；后续轮次未提及不代表恢复旧值
             4. 明确切换话题时，清除旧话题全部条件，围绕新话题重建
-            5. rewritten_query 必须自足完整（含时间/维度/筛选），不依赖历史；补全仅依据历史与当前提问中的信息，禁止编造条件
+            5. rewritten_query 必须自足完整（含用户已指定的时间/维度/筛选），不依赖历史；补全仅依据历史与当前提问中的信息，禁止编造条件
             ## 匹配规则
             1. 用户问题与候选指标口径一致时填 matched_metric（name 取候选指标名），否则为 null
             2. 用户的时间表达解析为 time_range；分组表达（按地区/按渠道）解析为 dimensions；筛选条件（支付宝渠道）解析为 filters；同比/环比解析为 comparison
             3. 问题模糊（如"销售额"同时匹配多个不同口径指标）时 need_clarification=true 并给出选项
             4. 问候/闲聊 intent=GREETING；与数据无关 intent=OUT_OF_SCOPE
             5. 问明细/清单/记录类问题（如"列出订单"）intent=QUERY_TABLE
-            6. 缺省时间补"近30天"
+            6. 时间边界：用户未表达时间时 time_range 一律为 null（覆盖全部数据），禁止默认补"近30天"；"全量/全部/所有/整体/总计/历史/至今"等全量语义必须为 null。只有趋势/预测类问题（"看看走势/趋势/预测"）且未指定时间时才补 last_30d，并在 rewritten_query 中写明"近30天"
             7. 预测/趋势外推类问题（"预测/预计下个月/未来7天会怎样"）intent=PREDICT 且必须匹配 matched_metric（预测目标），prediction.horizon_days 从"未来N天/下个月(30)"解析，缺省 30
             8. 用户说"按月/按周/按季度/按年"时填 granularity；"本月1-12号对比上月同期"时 comparison_align=true
             9. 用户一次要求两个及以上指标同环比对比时，matched_metrics 填全部指标名，matched_metric 填第一个
