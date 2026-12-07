@@ -466,7 +466,7 @@ refunds.refund_amount = orders.pay_amount    （退款单为全额退款）
 | 库名 | `iqp_demo` | 不要填 `iqp` |
 | 用户名 | `iqp` 或你的库账号 | 演示用；生产用只读账号 |
 | 密码 | 你的库密码 | 编辑时留空表示不修改 |
-| JDBC 参数 | 留空 | 需要 schema 时再加 `?currentSchema=public` |
+| JDBC 参数 | 留空 | 需要 schema 时加 `currentSchema=public`（`?` 前缀可选，代码自动处理） |
 | 池大小 | `10` | 默认值；并发高再调 |
 | 工作空间 | 先留空（全空间共享） | 第 8 章再做工作空间隔离 |
 
@@ -1104,7 +1104,7 @@ Join：
 
 | 字段 | 作用 | 建议方式 |
 |---|---|---|
-| `allowedDimensions` | 指标允许的维度/筛选/时间维度白名单；空=不限；违规返回 400 | `PUT /api/v1/metrics/{id}`，body 带 `allowedDimensions` JSON 数组 |
+| `allowedDimensions` | 指标允许的维度/筛选/时间维度白名单；空=不限；违规返回 400 | `PUT /api/v1/metrics/{id}`，body 带 `allowedDimensions` JSON 字符串 |
 | `metricTimeDim` | 覆盖模型默认时间维度 | 同上 |
 | `sm_measure.non_additive_dimension` / `non_additive_mode` | 半累加度量，按快照日取 LAST/MAX 等 | 高级建模，当前无 UI |
 | API Key `expiresAt` | 密钥过期时间 | 创建 API Key 的接口 body |
@@ -1113,10 +1113,10 @@ Join：
 | 审计日志 | `audit_log` / `metric_change_log` | 数据库查看；无独立页面 |
 | 快捷问法新增 | 页面只展示/删除 | `POST /api/v1/quick-queries` |
 
-`allowedDimensions` 的例子：只允许 `paid_gmv` 按 `region`、`channel` 和 `order_date` 查，防止用户按 `payment_method` 拆：
+`allowedDimensions` 的例子：只允许 `paid_gmv` 按 `region`、`channel` 和 `order_date` 查，防止用户按 `payment_method` 拆。API 请求中需传 JSON 字符串：
 
 ```json
-["region", "channel", "order_date"]
+"[\"region\", \"channel\", \"order_date\"]"
 ```
 
 配置后问“按支付方式看实付销售额”应返回 400 或提示维度不允许；问“按区域看实付销售额”正常。这个能力适合对外暴露的受控指标，但演示时不要一开始就配，先把全维度跑通。
@@ -2045,3 +2045,5 @@ LIMIT 1;
 ### 12.5 一句话记住这套演示
 
 **订单表管订单粒度（GMV、实付、状态），明细表管商品粒度（品类、品牌、销量），支付/退款/评价各自是独立事实表；语义层把粒度、Join、口径固化，问数时语义优先、NL2SQL 兜底，所有查询统一过安全执行器。**
+
+> AI生成
