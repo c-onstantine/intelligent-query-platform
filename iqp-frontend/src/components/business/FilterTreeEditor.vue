@@ -19,6 +19,7 @@
           v-for="(child, i) in node.children"
           :key="i"
           :node="child"
+          :field-options="fieldOptions"
           @remove="removeChild(i)"
         />
       </div>
@@ -26,7 +27,9 @@
 
     <!-- 单条件 -->
     <div v-else class="condition-row">
-      <AppInput v-model="node.field" placeholder="字段名" size="small" width="150px" />
+      <AppSelect v-if="fieldOptions.length" v-model="node.field" :options="fieldOptions"
+        size="small" width="150px" filterable allow-create placeholder="字段名" />
+      <AppInput v-else v-model="node.field" placeholder="字段名" size="small" width="150px" />
       <AppSelect v-model="node.op" :options="opOptions" size="small" width="118px" :clearable="false" />
       <AppInput
         v-if="hasValue"
@@ -51,7 +54,9 @@ import { AppButton, AppInput, AppSelect } from '@/components/base'
 
 const props = defineProps({
   node: { type: Object, required: true },
-  isRoot: { type: Boolean, default: false }
+  isRoot: { type: Boolean, default: false },
+  /** 可选字段列表，传入后字段名变为下拉选择（仍可手输），为空则退化为输入框 */
+  fieldOptions: { type: Array, default: () => [] }
 })
 
 defineEmits(['remove'])

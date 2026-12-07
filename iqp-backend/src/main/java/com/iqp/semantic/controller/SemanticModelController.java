@@ -276,7 +276,8 @@ public class SemanticModelController {
     // ==================== 校验与保存 ====================
 
     private void validate(ModelSaveReq req, Long selfId) {
-        if (!SqlLiterals.isIdentifier(req.getName())) {
+        trimNames(req);
+        if (!SqlLiterals.isValidIdentifier(req.getName())) {
             throw new BizException("模型名仅允许字母数字下划线");
         }
         SemanticModelEntity exists = modelMapper.selectOne(new LambdaQueryWrapper<SemanticModelEntity>()
@@ -296,7 +297,7 @@ public class SemanticModelController {
         }
         Set<String> dimNames = new HashSet<>();
         for (DimItem d : orEmpty(req.getDimensions())) {
-            if (!SqlLiterals.isIdentifier(d.getName())) {
+            if (!SqlLiterals.isValidIdentifier(d.getName())) {
                 throw new BizException("维度名非法: " + d.getName());
             }
             if (!dimNames.add(d.getName())) {
@@ -305,13 +306,13 @@ public class SemanticModelController {
             if (!DimType.isValid(d.getDimType())) {
                 throw new BizException("维度类型仅支持 CATEGORICAL/TIME: " + d.getName());
             }
-            if (!SqlLiterals.isIdentifier(d.getColumnName())) {
+            if (!SqlLiterals.isValidIdentifier(d.getColumnName())) {
                 throw new BizException("维度列名非法: " + d.getColumnName());
             }
         }
         Set<String> measureNames = new HashSet<>();
         for (MeasureItem m : orEmpty(req.getMeasures())) {
-            if (!SqlLiterals.isIdentifier(m.getName())) {
+            if (!SqlLiterals.isValidIdentifier(m.getName())) {
                 throw new BizException("度量名非法: " + m.getName());
             }
             if (!measureNames.add(m.getName())) {
@@ -327,7 +328,7 @@ public class SemanticModelController {
             if (agg != AggFunction.NONE && (m.getColumnName() == null || m.getColumnName().isBlank())) {
                 throw new BizException("度量 " + m.getName() + " 需配置统计字段");
             }
-            if (m.getColumnName() != null && !SqlLiterals.isIdentifier(m.getColumnName())) {
+            if (m.getColumnName() != null && !SqlLiterals.isValidIdentifier(m.getColumnName())) {
                 throw new BizException("统计字段名非法: " + m.getColumnName());
             }
         }
@@ -343,10 +344,10 @@ public class SemanticModelController {
             if (!seenJoin.add(j.getRightModelId() + ":" + j.getLeftColumn() + ":" + j.getRightColumn())) {
                 throw new BizException("重复的关联配置");
             }
-            if (!SqlLiterals.isIdentifier(j.getLeftColumn())) {
+            if (!SqlLiterals.isValidIdentifier(j.getLeftColumn())) {
                 throw new BizException("关联字段名非法: " + j.getLeftColumn());
             }
-            if (!SqlLiterals.isIdentifier(j.getRightColumn())) {
+            if (!SqlLiterals.isValidIdentifier(j.getRightColumn())) {
                 throw new BizException("关联字段名非法: " + j.getRightColumn());
             }
             if (j.getJoinType() != null && !j.getJoinType().matches("LEFT|INNER")) {
@@ -376,6 +377,30 @@ public class SemanticModelController {
                 }
             }
         }
+    }
+
+    /** 裁剪所有名称/列名首尾空白，避免复制粘贴带入的空格、换行触发标识符校验失败 */
+    private void trimNames(ModelSaveReq req) {
+        req.setName(trim(req.getName()));
+        req.setLabel(trim(req.getLabel()));
+        req.setPrimaryEntity(trim(req.getPrimaryEntity()));
+        req.setDefaultTimeDim(trim(req.getDefaultTimeDim()));
+        for (DimItem d : orEmpty(req.getDimensions())) {
+            d.setName(trim(d.getName()));
+            d.setColumnName(trim(d.getColumnName()));
+        }
+        for (MeasureItem m : orEmpty(req.getMeasures())) {
+            m.setName(trim(m.getName()));
+            m.setColumnName(trim(m.getColumnName()));
+        }
+        for (JoinItem j : orEmpty(req.getJoins())) {
+            j.setLeftColumn(trim(j.getLeftColumn()));
+            j.setRightColumn(trim(j.getRightColumn()));
+        }
+    }
+
+    private static String trim(String value) {
+        return value == null ? null : value.trim();
     }
 
     private void apply(SemanticModelEntity model, ModelSaveReq req) {

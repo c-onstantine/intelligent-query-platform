@@ -17,6 +17,11 @@ http.interceptors.request.use((config) => {
   return config
 })
 
+function clearAuth() {
+  useUserStore().clear()
+  useMenuStore().clear()
+}
+
 // 响应拦截：统一解包 R{code,message,data}；401 跳登录
 http.interceptors.response.use(
   (resp) => {
@@ -26,10 +31,7 @@ http.interceptors.response.use(
         return body.data
       }
       if (body.code === 401) {
-        const userStore = useUserStore()
-        const menuStore = useMenuStore()
-        userStore.clear()
-        menuStore.clear()
+        clearAuth()
         if (window.location.pathname !== '/login') {
           window.location.href = '/login'
         }
@@ -41,14 +43,16 @@ http.interceptors.response.use(
     return body
   },
   (err) => {
-    if (err.response && err.response.status === 401) {
-      const userStore = useUserStore()
-      const menuStore = useMenuStore()
-      userStore.clear()
-      menuStore.clear()
-      window.location.href = '/login'
-    } else if (err.response && err.response.data && err.response.data.message) {
-      ElMessage.error(err.response.data.message)
+    const status = err.response && err.response.status
+    const respBody = err.response && err.response.data
+    if (status === 401) {
+      clearAuth()
+      ElMessage.error((respBody && respBody.message) || '登录已过期，请重新登录')
+      if (window.location.pathname !== '/login') {
+        window.location.href = '/login'
+      }
+    } else if (respBody && respBody.message) {
+      ElMessage.error(respBody.message)
     }
     return Promise.reject(err)
   }

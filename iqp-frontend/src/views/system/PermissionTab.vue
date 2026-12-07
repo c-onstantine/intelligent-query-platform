@@ -81,7 +81,7 @@
           <BindingSelects v-model:user-id="rowForm.userId" v-model:role-id="rowForm.roleId" />
         </el-form-item>
         <el-form-item label="过滤条件" required>
-          <FilterTreeEditor :node="rowForm.tree" :is-root="true" />
+          <FilterTreeEditor :node="rowForm.tree" :is-root="true" :field-options="fieldOptions" />
         </el-form-item>
       </el-form>
     </FormDialog>
@@ -102,10 +102,12 @@
     <FormDialog v-model="columnDialog" :title="columnEditing ? '编辑列权限' : '新建列权限'" width="520px" :loading="saving" @confirm="saveColumn">
       <el-form label-width="80px">
         <el-form-item label="表名" required>
-          <AppInput v-model="columnForm.tableName" maxlength="128" placeholder="如：sales_order" />
+          <AppSelect v-model="columnForm.tableName" :options="tableNameOptions" filterable allow-create width="100%"
+            placeholder="选择表" @change="onColumnTableChange" />
         </el-form-item>
         <el-form-item label="列名" required>
-          <AppInput v-model="columnForm.columnName" maxlength="128" placeholder="如：phone" />
+          <AppSelect v-model="columnForm.columnName" :options="columnNameOptionsForForm" filterable allow-create width="100%"
+            placeholder="选择字段" :disabled="!columnForm.tableName" />
         </el-form-item>
         <el-form-item label="动作" required>
           <el-radio-group v-model="columnForm.action">
@@ -122,7 +124,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import FilterTreeEditor from '@/components/business/FilterTreeEditor.vue'
 import {
@@ -130,7 +132,8 @@ import {
   deleteRowPermission, toggleRowPermission, testRowFilter,
   listColumnPermissions, createColumnPermission, updateColumnPermission,
   deleteColumnPermission, toggleColumnPermission,
-  listDatasourceBindings, createDatasourceBinding, deleteDatasourceBinding
+  listDatasourceBindings, createDatasourceBinding, deleteDatasourceBinding,
+  listTables, getTable
 } from '@/api'
 import { useDataSources } from '@/composables/useDataSources'
 import { useUsersAndRoles } from '@/composables/useUsersAndRoles'
@@ -140,7 +143,7 @@ import FormDialog from '@/components/common/FormDialog.vue'
 import DataSourceSelect from '@/components/business/DataSourceSelect.vue'
 import BindingSelects from '@/components/business/BindingSelects.vue'
 import CodeBlock from '@/components/common/CodeBlock.vue'
-import { AppButton, AppInput, DataTable, TableAction, StatusTag, FilterBar } from '@/components/base'
+import { AppButton, AppInput, AppSelect, DataTable, TableAction, StatusTag, FilterBar } from '@/components/base'
 
 const { dataSources, ensureLoaded: loadDataSources, nameOf: dsName } = useDataSources()
 const { ensureLoaded: loadUsersAndRoles, userLabel, roleName } = useUsersAndRoles()
@@ -191,7 +194,77 @@ const testResult = ref(null)
 const testing = ref(false)
 const testFilterTree = ref('')
 
+const tableOptions = ref([])
+const tableColumnCache = ref({})
+const fieldOptions = ref([])
+
 onMounted(load)
+
+const tableNameOptions = computed(() =>
+  tableOptions.value.map(t => ({
+    label: t.businessName ? t.tableName + '（' + t.businessName + '）' : t.tableName,
+    value: t.tableName
+  }))
+)
+
+const selectedTableMetaId = computed(() => {
+  const t = tableOptions.value.find(x => x.tableName === columnForm.tableName)
+  return t ? t.id : null
+})
+
+const columnNameOptionsForForm = computed(() => {
+  const cols = (selectedTableMetaId.value && tableColumnCache.value[selectedTableMetaId.value]) || []
+  const opts = cols.map(c => ({
+    label: c.businessName ? c.businessName + '（' + c.columnName + '）' : c.columnName,
+    value: c.columnName
+  }))
+  const cur = columnForm.columnName
+  if (cur && !opts.some(o => o.value === cur)) {
+    return [{ label: cur, value: cur }, ...opts]
+  }
+  return opts
+})
+
+/** 按 tableMetaId 缓存字段列表，避免重复请求 */
+async function ensureTableColumns(tableMetaId) {
+  if (!tableMetaId || tableColumnCache.value[tableMetaId]) return
+  const detail = await getTable(tableMetaId)
+  tableColumnCache.value[tableMetaId] = (detail.columns || []).map(c => ({ ...c }))
+}
+
+async function onColumnTableChange() {
+  if (!selectedTableMetaId.value) {
+    columnForm.columnName = ''
+    return
+  }
+  await ensureTableColumns(selectedTableMetaId.value)
+  const cols = tableColumnCache.value[selectedTableMetaId.value] || []
+  if (columnForm.columnName && !cols.some(c => c.columnName === columnForm.columnName)) {
+    columnForm.columnName = ''
+  }
+}
+
+/** 行权限字段下拉：按表分组展示该数据源下所有字段 */
+async function loadFieldOptions() {
+  if (!datasourceId.value) {
+    fieldOptions.value = []
+    return
+  }
+  if (!tableOptions.value.length) {
+    tableOptions.value = (await listTables({ datasourceId: datasourceId.value })) || []
+  }
+  await Promise.all(tableOptions.value.map(t => ensureTableColumns(t.id)))
+  fieldOptions.value = tableOptions.value
+    .map(t => ({
+      label: t.businessName ? t.tableName + '（' + t.businessName + '）' : t.tableName,
+      value: t.tableName,
+      options: (tableColumnCache.value[t.id] || []).map(c => ({
+        label: c.businessName ? c.columnName + '（' + c.businessName + '）' : c.columnName,
+        value: c.columnName
+      }))
+    }))
+    .filter(g => g.options.length)
+}
 
 async function load() {
   await loadDataSources()
@@ -203,6 +276,7 @@ async function load() {
   rowRules.value = (await listRowPermissions({ datasourceId: datasourceId.value })) || []
   columnRules.value = (await listColumnPermissions({ datasourceId: datasourceId.value })) || []
   bindings.value = (await listDatasourceBindings({ datasourceId: datasourceId.value })) || []
+  tableOptions.value = (await listTables({ datasourceId: datasourceId.value })) || []
 }
 
 /** 绑定对象展示：用户 / 角色 / 所有人 */
@@ -253,6 +327,7 @@ function openRowCreate() {
   rowForm.roleId = null
   rowForm.tree = newTree()
   rowDialog.value = true
+  loadFieldOptions()
 }
 
 function openRowEdit(row) {
@@ -266,6 +341,7 @@ function openRowEdit(row) {
     rowForm.tree = newTree()
   }
   rowDialog.value = true
+  loadFieldOptions()
 }
 
 function validateTree(node) {
@@ -375,6 +451,8 @@ function openColumnEdit(row) {
   columnForm.userId = row.userId
   columnForm.roleId = row.roleId
   columnDialog.value = true
+  const t = tableOptions.value.find(x => x.tableName === row.tableName)
+  if (t) ensureTableColumns(t.id)
 }
 
 async function saveColumn() {
