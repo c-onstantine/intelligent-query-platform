@@ -6,3 +6,6 @@
 # IDE
 .idea/
 .vscode/
+
+# 编译产物
+*.class
