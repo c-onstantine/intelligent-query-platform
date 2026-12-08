@@ -1,6 +1,6 @@
-# IQP 中间件编排（192.168.56.3 虚机）
+# IQP 中间件编排（Docker 宿主机）
 
-本目录用于在 CentOS 7 虚机（192.168.56.3）上用 Docker Compose 启动 IQP 应用所需的中间件：
+本目录用于在 Docker 宿主机（示例为 CentOS 7 虚机，地址按实际环境填写）上用 Docker Compose 启动 IQP 应用所需的中间件：
 
 | 服务 | 镜像 | 用途 | 宿主机端口 |
 |---|---|---|---|
@@ -28,7 +28,7 @@ docker pull pgvector/pgvector:pg17
 docker pull redis:7-alpine
 # 若虚机无外网，在有网主机 save 后 load：
 #   docker save pgvector/pgvector:pg17 redis:7-alpine > iqp-middleware.tar
-#   scp iqp-middleware.tar 192.168.56.3:/tmp/ && docker load -i /tmp/iqp-middleware.tar
+#   scp iqp-middleware.tar <docker-host>:/tmp/ && docker load -i /tmp/iqp-middleware.tar
 
 # 4. 启动
 docker compose up -d
@@ -50,18 +50,18 @@ docker exec -it iqp-redis redis-cli -a "<你的 IQP_REDIS_PASSWORD>" ping
 应用通过环境变量读取中间件地址（见 `application.yml`），本机启动前设置：
 
 ```bash
-# 数据库（指向虚机）
-export IQP_DB_URL="jdbc:postgresql://192.168.56.3:5432/iqp"
+# 数据库（指向宿主机）
+export IQP_DB_URL="jdbc:postgresql://<docker-host>:5432/iqp"
 export IQP_DB_USERNAME="iqp"          # 与 .env 的 IQP_DB_USERNAME 一致
 export IQP_DB_PASSWORD="<.env 中 IQP_DB_PASSWORD>"
 
-# Redis（指向虚机）
-export IQP_REDIS_HOST="192.168.56.3"
+# Redis（指向宿主机）
+export IQP_REDIS_HOST="<docker-host>"
 export IQP_REDIS_PORT="6379"
 export IQP_REDIS_PASSWORD="<.env 中 IQP_REDIS_PASSWORD>"
 ```
 
-> 虚机防火墙：CentOS 7 默认 firewalld 可能拦截 5432/6379。若连接被拒，放行端口：
+> 宿主机防火墙：CentOS 7 默认 firewalld 可能拦截 5432/6379。若连接被拒，放行端口：
 > ```bash
 > sudo firewall-cmd --permanent --add-port=5432/tcp
 > sudo firewall-cmd --permanent --add-port=6379/tcp

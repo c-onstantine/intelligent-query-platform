@@ -3,7 +3,7 @@
 > 执行日期：2026-12-07  
 > 参照文档：`docs/2026-12-01-iqp-demo-guide.md`  
 > 演示数据：`docs/iqp_demo_data.sql`  
-> 数据源：PostgreSQL 17（192.168.56.3:5432/iqp_demo）
+> 数据源：PostgreSQL 17（`localhost:5432/iqp_demo`，演示环境）
 
 ---
 
