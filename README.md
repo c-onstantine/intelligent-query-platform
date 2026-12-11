@@ -119,6 +119,7 @@
 - **快捷查询** — 问句收藏与一键重问
 - **推荐问题** — 基于问数历史与指标分布推荐下一问
 - **数据预测** — 最小二乘线性回归 + 近期残差修正 + 80% 置信区间，代码算数、LLM 只解读
+- **指标波动归因** — 总量 → 维度成员拆解 → 贡献度排序 + 长尾残差「其他」；仅可加指标（`SIMPLE` + `SUM`/`COUNT`）做贡献度拆分，比率 / 派生 / 累计类自动降级为成员自身对比；指标管理行内与问数回答「为什么变化」双入口
 - **可观测** — `traceId` 贯穿全链路、`llm_call_log`（step / tokens / 耗时 / 错误）、`query_log`（SQL / 行数 / 耗时 / 查询计划）、运营看板（赞踩比、通道分布、趋势）
 - **分享与出图** — 消息生成分享 token，公开分享页 + 服务端 PNG 出图
 - **MCP 协议** — `iqp_query`、`iqp_list_metrics` 两个工具，外部 AI 助手可安全复用问数链路
@@ -218,7 +219,7 @@ EOF
 mvn spring-boot:run
 ```
 
-平台库表结构与向量列由 **Flyway** 自动迁移（`db/migration/V1__init.sql` ~ `V16__metric_datasource_scoped_name.sql`），无需手动建表。
+平台库表结构与向量列由 **Flyway** 自动迁移（`db/migration/V1__init.sql` ~ `V17__attribution_config.sql`），无需手动建表。
 
 > ⚠️ Embedding 输出维度必须与 `iqp.embedding.dimensions`（默认 1024）以及迁移后的 `vector(1024)` 列一致，否则写入向量时报维度不匹配。
 
@@ -246,6 +247,7 @@ REST 风格，前缀 `/api/v1`：
 | 语义模型 | `GET/POST /semantic-models`、`GET/PUT/DELETE /semantic-models/{id}`、`POST /semantic-models/generate` |
 | 指标 | `GET/POST /metrics`、`GET/PUT/DELETE /metrics/{id}`、`POST /metrics/{id}/preview`、`POST /metrics/{id}/revectorize`、`POST /metrics/revectorize-batch` |
 | 确定性查询 | `POST /queries`（语义层 SQL 编译与执行） |
+| 指标归因 | `POST /insights/attribute`（总量 + 维度成员贡献度拆解） |
 | 智能问数 | `POST/GET /chat/conversations`、`PUT /chat/conversations/{id}/title`、`DELETE /chat/conversations/{id}`、`DELETE /chat/conversations/batch`、`POST /chat/conversations/{id}/messages`、`POST /chat/conversations/{id}/messages/stream`（SSE）、`POST /chat/ask`、`GET /chat/conversations/{id}/messages`、`GET /chat/conversations/{id}/messages/{messageId}` |
 | 反馈与收藏 | `POST /feedbacks`、`GET/POST /quick-queries`、`DELETE /quick-queries/{id}` |
 | 评测 | `GET /evaluations/cases`、`PUT/DELETE /evaluations/cases/{id}`、`POST /evaluations/run`、`GET /evaluations/runs/{id}` |
@@ -275,6 +277,8 @@ intelligent-query-platform/
 │   │   │   └── controller / service / mapper / entity / support
 │   │   ├── datasource/                   # 数据源管理、动态连接池、元数据采集、Excel 导入
 │   │   │   └── controller / service / mapper / entity
+│   │   ├── insight/                      # 指标归因：总量对比、维度贡献度拆解、结论生成
+│   │   │   └── controller / service
 │   │   ├── feedback/                     # 反馈、快捷查询、评测案例与回归运行
 │   │   │   └── controller / service / mapper / entity
 │   │   ├── security/                     # JWT/RBAC、行/列权限、统一查询出口、审计
@@ -285,7 +289,7 @@ intelligent-query-platform/
 │   │       └── controller / service / mapper / entity（应用配置相关）
 │   ├── src/main/resources/
 │   │   ├── application.yml
-│   │   └── db/migration/                 # Flyway V1 ~ V16（含 pgvector 扩展）
+│   │   └── db/migration/                 # Flyway V1 ~ V17（含 pgvector 扩展）
 │   └── docker/                           # 中间件编排（PG + pgvector + Redis）
 ├── iqp-frontend/                         # Vue 3 前端
 │   ├── public/                           # logo.png / favicon-32.png / apple-touch-icon.png
@@ -351,10 +355,13 @@ intelligent-query-platform/
 - [x] 数据预测（线性回归 + 置信区间）+ 图表推荐 + 分享链接与服务端出图
 - [x] MCP 协议开放 + API Key 鉴权 + 系统配置中心
 
+**V2 已交付**
+
+- [x] 指标波动归因（维度贡献度拆解 + 不可加指标降级 + 规则 / AI 双解读）
+
 **V2 规划中**
 
 - [ ] 元数据定时 / 增量同步与 DDL 变更检测（变更后自动重新向量化）
-- [ ] 自动归因分析（指标波动自动下钻维度与贡献度）
 - [ ] 报表 / 看板沉淀（问数结果一键固化为看板卡片）
 - [ ] 数据血缘（指标 → 字段 → 源表链路可视化）
 - [ ] OLAP 直连（Doris / StarRocks / ClickHouse 驱动开放，方言已就绪）
@@ -367,6 +374,7 @@ intelligent-query-platform/
 - Logo 及 IP 形象（海盐浅蓝数据小鲸，F4 机灵歪嘴笑表情）为纯手写 SVG，候选与选定稿见 `docs/logo-candidates/v2-ip-as-logo-svg/`
 - 详细设计：[docs/2026-11-17-intelligent-query-platform-design.md](docs/2026-11-17-intelligent-query-platform-design.md)
 - 演示与实操：[docs/2026-12-01-iqp-demo-guide.md](docs/2026-12-01-iqp-demo-guide.md)
+- 指标波动归因：[docs/2026-12-11-metric-attribution-design.md](docs/2026-12-11-metric-attribution-design.md)
 - 本项目为内部项目，未设开源许可证
 
 ---

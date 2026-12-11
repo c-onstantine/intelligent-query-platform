@@ -1559,6 +1559,16 @@ public class MetricQueryEngine {
         };
     }
 
+    /** 归因等上层能力复用：解析时间区间（period 或 start/end） */
+    public LocalDate[] resolveRange(TimeRange range) {
+        return resolveTimeRange(range);
+    }
+
+    /** 归因等上层能力复用：按对比周期平移时间区间，与比较查询的 prev 口径保持一致 */
+    public LocalDate[] shiftRange(LocalDate start, LocalDate end, String comparison, boolean alignSamePeriod) {
+        return shift(start, end, normalizeComparison(comparison), alignSamePeriod);
+    }
+
     private LocalDate[] shift(LocalDate start, LocalDate end, String comparison, boolean alignSamePeriod) {
         LocalDate prevStart = switch (comparison) {
             case "YOY" -> start.minusYears(1);

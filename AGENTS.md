@@ -15,7 +15,8 @@
 **关键文档**：
 - 架构设计：`docs/2026-11-17-intelligent-query-platform-design.md`
 - 语义层重构：`docs/2026-11-23-metric-module-semantic-layer-redesign.md`（含第 11 节业界差距补齐）
-- SQLBot 对标能力设计：`docs/2026-11-25-sqlbot-feature-parity-design.md`（**当前开发依据**，批次 1/2/3）
+- SQLBot 对标能力设计：`docs/2026-11-25-sqlbot-feature-parity-design.md`（批次 1/2/3 已交付）
+- 指标波动归因：`docs/2026-12-11-metric-attribution-design.md`
 
 ## 二、核心约定（最高优先级）
 
@@ -54,6 +55,7 @@ npm run build
 | `com.iqp.semantic` | 表/字段元数据、语义模型（维度/度量/Join）、指标、MetricQueryEngine | controller / service / mapper / entity / support |
 | `com.iqp.nl2sql` | Nl2SqlService、SqlSecurityGate、TargetQueryExecutor、SqlExample* | controller / service / mapper / entity |
 | `com.iqp.datasource` | 数据源、动态连接池、元数据同步 | controller / service / mapper / entity |
+| `com.iqp.insight` | 指标波动归因：AttributionService（总量 + 维度贡献度拆解 + 结论）、AttributionController | controller / service |
 | `com.iqp.feedback` | 反馈、快捷查询、评测案例 | controller / service / mapper / entity |
 | `com.iqp.security` | JWT/RBAC、行/列权限、PermissionSqlCompiler、SecurityQueryExecutor | controller / service / mapper / entity / filter / config / support |
 | `com.iqp.share` / `workspace` / `user` / `mcp` / `llm` | 分享、工作空间、用户、MCP、LLM 客户端 | 按模块分层 |
@@ -62,7 +64,7 @@ npm run build
 - **包结构约定**：后端按业务模块划分包（`com.iqp.<module>`），模块内再按 `controller / service / mapper / entity` 分层；枚举、Prompt、Trace、Helper 等非分层类放 `support`，安全过滤器放 `filter`，Spring 配置放 `config`。新增类请放入对应分层子包，不要在模块根包堆放。
 - 后端分层：Controller（参数校验+R 封装）→ Service（业务）→ Mapper（继承 BaseMapper，@Select 注解式）
 - 前端：`src/api/index.js` 统一 API 封装；`src/views/{auth,chat,data,system,ops,share}/` 按页面域组织；`src/components/{base,common,business}/` 组件分层（base 原子 / common 通用 / business 业务）；`src/store/` Pinia
-- Flyway 脚本：`iqp-backend/src/main/resources/db/migration/`，当前已到 V4
+- Flyway 脚本：`iqp-backend/src/main/resources/db/migration/`，当前已到 V17（V17 = 归因配置项）
 
 ## 六、命名规范
 
@@ -100,3 +102,4 @@ scope 按模块缩写：`chat`/`metric`/`nl2sql`/`semantic`/`security`/`datasour
 - SQL 安全：所有目标库查询走 `SecurityQueryExecutor`；列 DENY 在执行前 AST 预检并 403，列 MASK 在结果集按 SELECT 表达式源列匹配后置零/脱敏，聚合表达式同样生效。
 - 查询计划：`BuiltSql.plan/metadata` 随查询接口返回，并写入 `message.plan_json` / `query_log.plan_json`。
 - 认证：JWT 带 `ver` claim，改密/禁用用户会 bump `token_version` 使旧 token 立即失效；登录失败按 `security.login.maxAttempts/lockMinutes` 锁定。
+- 指标归因：`POST /insights/attribute` 复用 `MetricQueryEngine` 取总量与维度成员，贡献度、残差「其他」全部由 `AttributionService` 计算。**只有可加指标（`SIMPLE` + 度量 `agg ∈ {SUM,COUNT}` 且 `nonAdditive≠1`）才做贡献度拆分**，其余返回 `mode=NON_ADDITIVE` 仅做成员对比，避免比率类指标出现错误的残差与贡献度。归因结论可交给 LLM 改写（`insight.attribution.llm-*` 配置，失败即熔断回规则文案），LLM 不参与任何数值计算。

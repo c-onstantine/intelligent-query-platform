@@ -102,6 +102,9 @@ export const listQueryLogs = (params) => http.get('/observability/query-logs', {
 // 运营看板
 export const getDashboard = (days) => http.get('/stats/dashboard', { params: { days } })
 
+// 指标波动归因
+export const attributeMetric = (data) => http.post('/insights/attribute', data)
+
 // SQL 示例库（NL2SQL few-shot）
 export const listSqlExamples = (params) => http.get('/sql-examples', { params })
 export const createSqlExample = (data) => http.post('/sql-examples', data)

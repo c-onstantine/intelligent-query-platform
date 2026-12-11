@@ -39,7 +39,7 @@
           @keyup.enter="load" @clear="load" />
         <AppButton @click="load">搜索</AppButton>
       </FilterBar>
-      <DataTable :data="list" :columns="columns" :actions-width="190">
+      <DataTable :data="list" :columns="columns" :actions-width="250">
         <template #cell-type="{ row }"><StatusTag :value="row.metricType" :map="TYPE_MAP" /></template>
         <template #cell-define="{ row }">{{ defineText(row) }}</template>
         <template #cell-enabled="{ row }">
@@ -48,6 +48,7 @@
         <template #actions="{ row }">
           <TableAction @click="openEdit(row)">编辑</TableAction>
           <TableAction @click="preview(row)">SQL预览</TableAction>
+          <TableAction @click="openAttribution(row)">归因</TableAction>
           <TableAction type="danger" @click="remove(row)">删除</TableAction>
         </template>
       </DataTable>
@@ -217,6 +218,11 @@
       <CodeBlock :code="previewText" :copyable="true" />
       <div v-if="previewParams.length" class="sql-params">参数：{{ previewParams.join('、') }}</div>
     </el-dialog>
+
+    <!-- 波动归因 -->
+    <el-drawer v-model="attrDrawer" title="指标波动归因" size="820px" destroy-on-close>
+      <AttributionPanel v-if="attrCtx" v-bind="attrCtx" />
+    </el-drawer>
   </div>
 </template>
 
@@ -234,6 +240,7 @@ import FormDialog from '@/components/common/FormDialog.vue'
 import CodeBlock from '@/components/common/CodeBlock.vue'
 import DataSourceSelect from '@/components/business/DataSourceSelect.vue'
 import MetricFilterRows from '@/components/business/MetricFilterRows.vue'
+import AttributionPanel from '@/components/business/AttributionPanel.vue'
 import { AppButton, AppInput, AppSelect, DataTable, TableAction, StatusTag, FilterBar } from '@/components/base'
 import { useUserStore } from '@/store/user'
 import { useDataSources } from '@/composables/useDataSources'
@@ -255,6 +262,8 @@ const previewText = ref('')
 const previewParams = ref([])
 const modelDetail = ref(null)
 const numModelDetail = ref(null)
+const attrDrawer = ref(false)
+const attrCtx = ref(null)
 const denModelDetail = ref(null)
 const tempRef = ref(null)
 const revectorizing = ref(false)
@@ -580,6 +589,33 @@ async function preview(row) {
   previewText.value = r.sql || ''
   previewParams.value = r.params || []
   previewDialog.value = true
+}
+
+function lastMonthRange() {
+  const now = new Date()
+  const first = new Date(now.getFullYear(), now.getMonth() - 1, 1)
+  const last = new Date(now.getFullYear(), now.getMonth(), 0)
+  const pad = (n) => String(n).padStart(2, '0')
+  return {
+    start: `${first.getFullYear()}-${pad(first.getMonth() + 1)}-01`,
+    end: `${last.getFullYear()}-${pad(last.getMonth() + 1)}-${pad(last.getDate())}`
+  }
+}
+
+function openAttribution(row) {
+  if (!row.datasourceId) {
+    ElMessage.warning('该指标未绑定数据源，无法归因')
+    return
+  }
+  const { start, end } = lastMonthRange()
+  attrCtx.value = {
+    datasourceId: Number(row.datasourceId),
+    metric: row.name,
+    start,
+    end,
+    comparison: 'MOM'
+  }
+  attrDrawer.value = true
 }
 
 async function remove(row) {

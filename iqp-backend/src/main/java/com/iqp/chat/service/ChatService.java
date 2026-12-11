@@ -980,9 +980,9 @@ public class ChatService {
                 MetricQueryEngine.BuiltSql built = metricQueryEngine.build(datasourceId, request);
                 result.setSqlText(built.sql());
                 result.setSqlParams(built.params());
-                result.setPlan(built.plan());
+                result.setPlan(withAttributionContext(built.plan(), request, result.getMatchedMetricName(), datasourceId));
                 result.setMetricMetadata(built.metadata());
-                ctx.setPlanJson(toJson(built.plan()));
+                ctx.setPlanJson(toJson(result.getPlan()));
                 log.info("语义层 SQL 生成成功: metric={}, sql={}", result.getMatchedMetricName(), built.sql());
             } catch (BizException e) {
                 log.warn("语义层查询失败，降级 NL2SQL: metric={}, error={}",
@@ -1009,6 +1009,35 @@ public class ChatService {
         result.setTruncated(executed.isTruncated());
         log.info("查询执行完成: channel={}, columns={}, rowCount={}",
                 result.getRouteChannel(), executed.getColumns().size(), executed.getRowCount());
+    }
+
+    /** 写入归因上下文：仅当存在对比周期与时间区间时落地，供前端「为什么变化」直接复用 */
+    private Map<String, Object> withAttributionContext(Map<String, Object> plan,
+                                                       MetricQueryEngine.QueryRequest request,
+                                                       String metricName, Long datasourceId) {
+        if (plan == null || request.getComparison() == null
+                || request.getTimeRange() == null || metricName == null) {
+            return plan;
+        }
+        try {
+            LocalDate[] range = metricQueryEngine.resolveRange(request.getTimeRange());
+            LocalDate[] prev = metricQueryEngine.shiftRange(range[0], range[1], request.getComparison(),
+                    Boolean.TRUE.equals(request.getAlignSamePeriod()));
+            Map<String, Object> attribution = new HashMap<>();
+            attribution.put("datasourceId", datasourceId);
+            attribution.put("metric", metricName);
+            attribution.put("start", range[0].toString());
+            attribution.put("end", range[1].toString());
+            attribution.put("prevStart", prev[0].toString());
+            attribution.put("prevEnd", prev[1].toString());
+            attribution.put("comparison", request.getComparison());
+            attribution.put("dimension", request.getDimensions() == null || request.getDimensions().isEmpty()
+                    ? null : request.getDimensions().get(0));
+            plan.put("attribution", attribution);
+        } catch (RuntimeException e) {
+            log.debug("归因上下文写入失败（不影响问数）: {}", e.getMessage());
+        }
+        return plan;
     }
 
     /** LLM-2：总结 + 图表推荐（埋点 SUMMARY） */

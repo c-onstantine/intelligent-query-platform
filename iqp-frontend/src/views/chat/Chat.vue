@@ -114,6 +114,7 @@
                 <AppButton link :type="feedbacks[m.id] === -1 ? 'warning' : 'info'"
                            @click="openThumbs(m)">有问题</AppButton>
                 <AppButton v-if="m.traceId" link @click="openTrace(m)">详情</AppButton>
+                <AppButton v-if="attributionOf(m)" link type="primary" @click="openAttribution(m)">为什么变化</AppButton>
                 <AppButton v-if="m.sqlText" link @click="openShare(m)">分享</AppButton>
               </div>
             </div>
@@ -225,6 +226,11 @@
         </div>
       </template>
     </el-drawer>
+
+    <!-- 波动归因 -->
+    <el-drawer v-model="attrDrawer" title="指标波动归因" size="820px" destroy-on-close>
+      <AttributionPanel v-if="attrCtx" v-bind="attrCtx" />
+    </el-drawer>
   </div>
 </template>
 
@@ -244,6 +250,7 @@ import { useDataSources } from '@/composables/useDataSources'
 import ChartView from '@/components/business/ChartView.vue'
 import CodeBlock from '@/components/common/CodeBlock.vue'
 import ResultTable from '@/components/business/ResultTable.vue'
+import AttributionPanel from '@/components/business/AttributionPanel.vue'
 import FormDialog from '@/components/common/FormDialog.vue'
 import DataSourceSelect from '@/components/business/DataSourceSelect.vue'
 import { AppButton, AppInput, AppSelect, DataTable, StatusTag } from '@/components/base'
@@ -295,6 +302,29 @@ const thumbReason = ref('')
 const thumbComment = ref('')
 const thumbMsgId = ref(null)
 
+// 归因抽屉
+const attrDrawer = ref(false)
+const attrCtx = ref(null)
+
+function attributionOf(m) {
+  const ctx = m.plan && m.plan.attribution
+  return ctx && ctx.metric && ctx.start && ctx.end ? ctx : null
+}
+
+function openAttribution(m) {
+  const ctx = attributionOf(m)
+  if (!ctx) return
+  attrCtx.value = {
+    datasourceId: Number(ctx.datasourceId || m.datasourceId),
+    metric: ctx.metric,
+    start: ctx.start,
+    end: ctx.end,
+    comparison: ctx.comparison || 'MOM',
+    dimension: ctx.dimension || ''
+  }
+  attrDrawer.value = true
+}
+
 // 图表实例引用（用于导出 PNG）
 const chartRefs = {}
 function setChartRef(id, el) {
@@ -343,6 +373,7 @@ async function openConversation(id) {
 function decorateMessage(m) {
   m.resultColumns = safeParse(m.resultColumns)
   m.resultRows = safeParse(m.resultRows)
+  m.plan = m.plan || safeParse(m.planJson)
   m.chart = m.chart || safeParse(m.chartConfig)
   m.suggestions = safeParse(m.suggestions)
   m.clarifyOptions = safeParse(m.clarifyOptions)
